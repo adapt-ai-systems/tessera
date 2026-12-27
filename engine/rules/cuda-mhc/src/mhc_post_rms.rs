@@ -876,6 +876,9 @@ pub(crate) fn propose_post_rms_pre(
     let mut found = None;
     for idx in (post_id.0 + 1)..at.0 {
         let cand = T(idx);
+        if cand == pre_sc || (!tree.output(cand) && tree.users(cand).is_empty()) {
+            continue;
+        }
         if let Some(s) = match_post_rms_site(tree, cand, Some(post_id))
             && s.rows == rows
             && s.pm.dim == dim

@@ -164,3 +164,34 @@ fn stored_runs_alone() {
     assert_eq!(stored.zones(), 1);
     assert!(!step(&stored).zoned());
 }
+
+#[test]
+fn rejects_cyclic_cover() {
+    use tessera_graph::Stage;
+    use tessera_lower::{Needs, Rule, Term};
+    #[derive(Clone, Copy, Debug, Kernel)]
+    #[launch(
+        name = self.0,
+        source = Map::plain(Vec::new()).source(),
+        launches = Vec::new(),
+        needs = Needs::text(),
+        guess = 1e-12,
+    )]
+    struct Bad(&'static str);
+    let m = Model::new(vec![Dim::fixed(Rows, 4)]);
+    let [x] = m.entry(EntryKind::Forward, [floats([Rows])]);
+    let a = x.scale(2.0);
+    let g = m.finish([(Role::Logits, &a.add(&a.scale(3.0)).scale(4.0))]);
+    let cyc: fn(&Tree, T) -> Option<Vec<Draft>> = |tr, t| {
+        let (Term::Stage(Stage::Add), &[a, b]) = (&tr.node(t).term, &tr.node(t).args[..]) else {
+            return None;
+        };
+        let n = tr.elements(t);
+        let d0 = Draft::new(Bad("bad_rw"), [b], n).also(b, n).also(a, n);
+        let d1 = Draft::new(Bad("bad_fwd"), [T(t.0 + 1)], n).choice(1);
+        Some(vec![d0, d1])
+    };
+    let dev = Device::default().adding(Box::leak(Box::new(Rule::made("cyc", "m", cyc))));
+    let p = lower(&g, 0, &[], &dev).unwrap();
+    assert!(p.steps.iter().all(|s| !s.kernel.name().starts_with("bad_")));
+}

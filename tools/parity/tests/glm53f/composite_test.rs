@@ -73,3 +73,59 @@ fn kda_tp2() {
     let sizes = [(Seqs, 1), (Rows, 32), (Context, 64)];
     check_rank(&sharded, &sizes, "cuda_kda_decay", DECAY_KERNELS);
 }
+
+#[test]
+fn headless_mhc_tp2() {
+    use tessera_graph::{DimName::*, Role};
+    use tessera_graph_passes::{MoeShard::Tp, OwnOpts, own_rows_opts, shard_mode};
+    use tessera_lower::form::{BF16_FORM as BF16, FP8_FORM as FP8};
+    use tessera_lower::{
+        Cluster, Compute, Device, Pins, Platform, Recipe, Settings, Wants, ZoneKind, lower_upto,
+    };
+    let mut cfg = Config::glm53f(8, 4096);
+    (
+        cfg.stack.layers,
+        cfg.dense_layers,
+        cfg.is_kda,
+        cfg.stack.taps,
+    ) = (2, 1, vec![true, false], vec![1]);
+    let (g, mut pins) = (stepper::<Plain>(&cfg), Pins::all(BF16));
+    (pins.activations, pins.outputs, pins.kept) = (BF16, BF16, FP8);
+    let sh = shard_mode(&g, &Parts::even(2), &pins.shares(&g), Tp)
+        .unwrap()
+        .graph
+        .wired(DType::Bf16);
+    let ow = own_rows_opts(&sh, OwnOpts::PLAIN).unwrap();
+    let mut r = Recipe {
+        pins,
+        compute: Compute::Bf16,
+        ..Default::default()
+    };
+    r.shape.set("mhc_post_rms:enable,rows=1..255", 0).unwrap();
+    let dev = Device::guess(&Settings::default())
+        .on(Platform::preset("cuda", "sm_121").unwrap())
+        .with(&r)
+        .zoned(Cluster::mesh(2, ZoneKind::Gpu))
+        .ranked(vec![0, 1])
+        .as_rank(0);
+    let taps = Wants::role(&sh, 0, Role::Taps);
+    for (gr, rows) in [(&sh, &[1u64, 16, 128, 256][..]), (&ow, &[256, 512])] {
+        for &n in rows {
+            let sz = [
+                (Seqs, 8),
+                (Rows, n),
+                (Context, 4096),
+                (Segments, 1),
+                (Picks, 1),
+            ];
+            for w in [Wants::NONE, Wants::ALL, taps] {
+                let p = lower_upto(gr, 0, w, &sz, &[Context, Segments], &dev).unwrap();
+                assert!(
+                    p.steps
+                        .iter()
+                        .all(|s| s.kernel.name() != "cuda_mhc_post_rms_pre")
+                );
+            }
+        }
+    }
+}

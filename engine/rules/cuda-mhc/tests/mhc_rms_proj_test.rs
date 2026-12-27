@@ -83,9 +83,13 @@ fn mhc_graph(r: u64, h: u64, post: Option<bool>, fl: u8, sl: Option<(u64, u64)>)
     let (l, o0) = (Role::Logits, rms_proj(&h_next));
     if fl & 4 != 0 {
         let gw: GainW = tessera_trace::declare(&m);
-        let pre = sc.slice(1, 0u64, 4u64).act(Act::Sigmoid).shift(1e-4);
+        let src = if fl & 16 != 0 { &o0 } else { &sc };
+        let pre = src.slice(1, 0u64, 4u64).act(Act::Sigmoid).shift(1e-4);
         let pre = sl.map_or(pre.clone(), |(off, _)| pre.slice(0, off, sub));
         let xp = h_next.mix(1, &pre).rms_norm(&gw.g, 1e-5);
+        if fl & 16 != 0 {
+            return m.finish([(l, &xp)]);
+        }
         let s = |t: &TrTensor, o: u64, n: u64| t.slice(1, o, n).scale(1.0);
         let (a, b, c, d) = (
             s(&o0, 0, 4),
@@ -315,6 +319,13 @@ fn mhc_rms_proj_lowers() {
     let mut dm_en = dm.clone();
     dm_en.knobs.parse("mhc_post_rms_pre:enable=1").unwrap();
     check_prp(&lp(256, 64, None, &dm_en), (16, 1, 128, 22_016, 1));
+    let mut dm_no_pr = dm.clone();
+    dm_no_pr.knobs.parse("mhc_post_rms:enable=0").unwrap();
+    let ks_seq_off = names(&mhc_graph(16, 128, Some(true), 21, None), &dm_no_pr);
+    assert!(ks_seq_off.contains(&KP) && !ks_seq_off.contains(&KPRP));
+    let ks_seq_on = names(&mhc_graph(256, 128, Some(true), 21, None), &dm);
+    assert_eq!(ks_seq_on.iter().filter(|&&k| k == KPR).count(), 1);
+    assert!(!ks_seq_on.contains(&KPRP));
 }
 
 #[test]

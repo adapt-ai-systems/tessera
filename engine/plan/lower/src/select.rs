@@ -342,7 +342,11 @@ fn emit_choice(
         let mut args = Vec::with_capacity(d.reads.len());
         for r in &d.reads {
             args.push(match r {
-                Read::Node(a) => vals[a.0 as usize].expect("arguments come first"),
+                Read::Node(a) => vals[a.0 as usize].unwrap_or_else(|| {
+                    let (rule, rows) = (choice.rule, tree.size(DimName::Rows));
+                    let (at, arg) = (tree.node(t).from, tree.node(*a).from);
+                    panic!("missing {a:?}({arg:?}) for `{rule}` at {t:?}({at:?}) rows={rows:?}");
+                }),
                 Read::Draft(at) => made[*at],
                 Read::Kept(index) => {
                     if tree.swa_ring(*index).is_some_and(|r| r.staged()) {

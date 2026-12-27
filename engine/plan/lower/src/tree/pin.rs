@@ -809,12 +809,8 @@ fn is_moe_mix(tree: &Tree, mut t: T) -> bool {
 
 /// Roots inside a cover at `t`. `None` if one leaks.
 pub(super) fn absorbs(tree: &Tree, t: T, reads: &[T], writes: &[T]) -> Option<Vec<T>> {
-    Some(
-        absorbs_shares(tree, t, reads, writes)?
-            .into_iter()
-            .filter_map(|(r, u, n)| (u == n).then_some(r))
-            .collect(),
-    )
+    let xs = absorbs_shares(tree, t, reads, writes)?.into_iter();
+    Some(xs.filter_map(|(r, u, n)| (u == n).then_some(r)).collect())
 }
 
 /// Roots inside a cover with `(used, total)` shares.
@@ -824,12 +820,14 @@ pub(super) fn absorbs_shares(
     reads: &[T],
     writes: &[T],
 ) -> Option<Vec<(T, usize, usize)>> {
+    let bad_r = |r: &T| r.0 >= t.0 || writes.contains(r);
+    let bad_w = |w: &T| (*w != t && w.0 >= t.0) || tree.leaf(*w);
+    if reads.iter().any(bad_r) || writes.iter().any(bad_w) {
+        return None;
+    }
     let args = &tree.node(t).args;
     if writes.is_empty() && args.iter().all(|a| tree.leaf(*a) || reads.contains(a)) {
         return Some(Vec::new());
-    }
-    if writes.iter().any(|w| *w != t && w.0 >= t.0) {
-        return None;
     }
     let inside = tree.inside_with(t, reads, writes);
     let (mut absorbed, mut kept) = (Vec::new(), Vec::new());

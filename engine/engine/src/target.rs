@@ -339,29 +339,103 @@ impl Engine {
     }
 }
 
-impl Hooks for Engine {
-    fn context(&self) -> usize {
-        self.context
-    }
-    fn slots(&self) -> usize {
-        self.slots
-    }
-    fn words(&self) -> Option<usize> {
-        self.words
-    }
-    fn edits_fit(&self, n: usize) -> bool {
-        Engine::edits_fit(self, n)
-    }
-    fn stateful(&self) -> bool {
-        self.stateful
-    }
-    fn exact_tail_reusable(&self) -> bool {
-        Engine::exact_tail_reusable(self)
-    }
-    fn exact_tail_slack(&self) -> usize {
-        self.ring_slack
-    }
+/// Writes `Hooks` methods that forward to `Engine` fields or methods.
+macro_rules! forward_hooks {
+    () => {};
+    (fn $n:ident(&self) -> $r:ty = $field:ident; $($rest:tt)*) => {
+        fn $n(&self) -> $r {
+            self.$field
+        }
+        forward_hooks!($($rest)*);
+    };
+    (fn $n:ident(&self $(, $p:ident: $t:ty)*) -> $r:ty; $($rest:tt)*) => {
+        fn $n(&self $(, $p: $t)*) -> $r {
+            Engine::$n(self $(, $p)*)
+        }
+        forward_hooks!($($rest)*);
+    };
+    (fn $n:ident(&mut self $(, $p:ident: $t:ty)*) $(-> $r:ty)?; $($rest:tt)*) => {
+        fn $n(&mut self $(, $p: $t)*) $(-> $r)? {
+            Engine::$n(self $(, $p)*)
+        }
+        forward_hooks!($($rest)*);
+    };
+    (synced fn $n:ident(&mut self $(, $p:ident: $t:ty)*) -> $r:ty; $($rest:tt)*) => {
+        fn $n(&mut self $(, $p: $t)*) -> $r {
+            self.require_synced()?;
+            Engine::$n(self $(, $p)*)
+        }
+        forward_hooks!($($rest)*);
+    };
+}
 
+impl Hooks for Engine {
+    forward_hooks! {
+        fn context(&self) -> usize = context;
+        fn slots(&self) -> usize = slots;
+        fn words(&self) -> Option<usize> = words;
+        fn stateful(&self) -> bool = stateful;
+        fn exact_tail_slack(&self) -> usize = ring_slack;
+        fn tap_width(&self) -> Option<usize> = taps;
+        fn draft_vocab_cap(&self) -> Option<usize> = draft_vocab_cap;
+        fn vocab_width(&self) -> Option<usize> = vocab;
+        fn min_pool_pages(&self) -> usize = min_pool_pages;
+        fn max_pool_pages(&self) -> usize = max_pool_pages;
+        fn yoco_tail(&self) -> usize = yoco_tail;
+        fn yoco_tap_back(&self) -> usize = yoco_tap_back;
+        fn vocab(&self) -> Option<usize> = vocab;
+        fn edits_fit(&self, n: usize) -> bool;
+        fn exact_tail_reusable(&self) -> bool;
+        fn snap_room(&self, n: usize) -> bool;
+        fn marks_grain(&self) -> usize;
+        fn moe_shape(&self) -> Option<(usize, usize)>;
+        fn edited(&self, allowed: &[&Allowed], edits: &[&[Edit]]) -> Result<Head, Error>;
+        fn has_ple(&self) -> bool;
+        fn has_tree_verify(&self) -> bool;
+        fn bounded_chunk_cap(&self, slot: u32) -> Option<usize>;
+        fn bounded_c_max(&self) -> Option<usize>;
+        fn marks_fit(&mut self) -> bool;
+        fn mark_size(&mut self, upto: usize) -> Option<usize>;
+        fn set_knobs(&mut self, knobs: &tessera_lower::Knobs);
+        fn settle(&mut self) -> Result<(), Error>;
+        fn set_slot_visual(&mut self, slot: u32, visual: Option<crate::VisualPrompt>);
+        fn commit(&mut self, rows: usize) -> Result<(), Error>;
+        fn commit_rows(&mut self, keep: &[bool]) -> Result<(), Error>;
+        fn hint_ple_linear(&mut self, rows: Vec<Row>);
+        fn hint_ple_discard(&mut self, rows: Vec<Row>);
+        fn warm_ple(&mut self, rows: Vec<Row>);
+        fn compact_kv(
+            &mut self,
+            slots: &[u32],
+            src_pos: &[u32],
+            dst_pos: &[u32]
+        ) -> Result<(), Error>;
+        synced fn copy_mark(
+            &mut self,
+            slot: u32,
+            upto: usize,
+            bytes: &mut [u8],
+            save: bool
+        ) -> Result<bool, Error>;
+        synced fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error>;
+        synced fn told(&mut self, mine: &[u8]) -> Result<Option<Vec<u8>>, Error>;
+        synced fn restore_kv(
+            &mut self,
+            kept: Option<&mut Kept>,
+            slot: u32,
+            tokens: &[u32],
+            skip: usize,
+            lead: bool
+        ) -> Result<usize, Error>;
+        synced fn sync_min(&mut self, value: usize) -> Result<usize, Error>;
+        synced fn load_kv_pages(
+            &mut self,
+            pages: &[u32],
+            tokens: &[u32],
+            vram: usize,
+            count: usize
+        ) -> Result<usize, Error>;
+    }
     fn state_period(&self) -> usize {
         usize::from(self.recurrent) * self.zigzag_ratio
     }
@@ -385,28 +459,6 @@ impl Hooks for Engine {
             Err(_) => self.pending_state_ops = None,
         }
     }
-    fn snap_room(&self, n: usize) -> bool {
-        Engine::snap_room(self, n)
-    }
-    fn marks_fit(&mut self) -> bool {
-        Engine::marks_fit(self)
-    }
-    fn marks_grain(&self) -> usize {
-        Engine::marks_grain(self)
-    }
-    fn mark_size(&mut self, upto: usize) -> Option<usize> {
-        Engine::mark_size(self, upto)
-    }
-    fn copy_mark(
-        &mut self,
-        slot: u32,
-        upto: usize,
-        bytes: &mut [u8],
-        save: bool,
-    ) -> Result<bool, Error> {
-        self.require_synced()?;
-        Engine::copy_mark(self, slot, upto, bytes, save)
-    }
     fn seed_ple_local(&mut self, slot: u32, prefix: &[u32]) {
         match self.require_synced() {
             Ok(()) => self.seed_ple_at(slot, prefix, false),
@@ -414,20 +466,11 @@ impl Hooks for Engine {
         }
     }
 
-    fn tap_width(&self) -> Option<usize> {
-        self.taps
-    }
     fn draft_taps(&self) -> Result<usize, Error> {
         if self.recurrent || (self.ring_chunk > 0 && self.ring_slack == 0) {
             return Err(Error::Stateful);
         }
         self.taps.ok_or(Error::Taps)
-    }
-    fn draft_vocab_cap(&self) -> Option<usize> {
-        self.draft_vocab_cap
-    }
-    fn vocab_width(&self) -> Option<usize> {
-        self.vocab
     }
     fn fill_ple_tokens(&mut self, tokens: &[u32], filled: usize) -> Result<Option<Tensor>, Error> {
         let Some(ple) = &mut self.ple else {
@@ -493,14 +536,8 @@ impl Hooks for Engine {
         self.agree_prep(prep)?;
         self.finish_unembed(rows, p.filled, p.out_slot, p.logits_slot, p.top_k)
     }
-    fn moe_shape(&self) -> Option<(usize, usize)> {
-        Engine::moe_shape(self)
-    }
     fn knob(&self, kernel: &str, name: &str) -> Option<usize> {
         self.knob_reader()(kernel, name)
-    }
-    fn set_knobs(&mut self, knobs: &tessera_lower::Knobs) {
-        Engine::set_knobs(self, knobs);
     }
     fn rank(&self) -> Option<u32> {
         self.control.as_ref().map(|c| c.rank())
@@ -510,16 +547,6 @@ impl Hooks for Engine {
     }
     fn lanes_mut(&mut self) -> Option<&mut Lanes> {
         self.lanes.as_mut()
-    }
-    fn min_pool_pages(&self) -> usize {
-        self.min_pool_pages
-    }
-    fn max_pool_pages(&self) -> usize {
-        self.max_pool_pages
-    }
-    fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
-        self.require_synced()?;
-        Engine::resize_kv_pool(self, target_pages)
     }
     fn runner(&self) -> &dyn Run {
         self.runner.as_ref()
@@ -540,20 +567,6 @@ impl Hooks for Engine {
         self.require_synced()?;
         self.invalidate_bias_upload();
         Ok(self.runner.copy_from(dst, offset, src, bytes)?)
-    }
-    fn edited(&self, allowed: &[&Allowed], edits: &[&[Edit]]) -> Result<Head, Error> {
-        Engine::edited(self, allowed, edits)
-    }
-
-    fn settle(&mut self) -> Result<(), Error> {
-        Engine::settle(self)
-    }
-    fn told(&mut self, mine: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        self.require_synced()?;
-        Engine::told(self, mine)
-    }
-    fn set_slot_visual(&mut self, slot: u32, visual: Option<crate::VisualPrompt>) {
-        Engine::set_slot_visual(self, slot, visual);
     }
     fn set_slot_visual_local(&mut self, slot: u32, visual: Option<crate::VisualPrompt>) {
         if let Some(cell) = self.slot_visual.get_mut(slot as usize) {
@@ -609,14 +622,6 @@ impl Hooks for Engine {
         Ok(stop)
     }
 
-    fn commit(&mut self, rows: usize) -> Result<(), Error> {
-        Engine::commit(self, rows)
-    }
-
-    fn commit_rows(&mut self, keep: &[bool]) -> Result<(), Error> {
-        Engine::commit_rows(self, keep)
-    }
-
     fn grow_kept_local(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
         self.require_synced()?;
         self.grow_kept_at(kept, rows, false)
@@ -634,18 +639,6 @@ impl Hooks for Engine {
             .copy_kept_pages(page, copies, sparse)?
             .then_some(())
             .ok_or(Error::RowPlace)
-    }
-
-    fn restore_kv(
-        &mut self,
-        kept: Option<&mut Kept>,
-        slot: u32,
-        tokens: &[u32],
-        skip: usize,
-        lead: bool,
-    ) -> Result<usize, Error> {
-        self.require_synced()?;
-        Engine::restore_kv(self, kept, slot, tokens, skip, lead)
     }
 
     fn spill_kv(&mut self, kept: Option<&Kept>, slot: u32, history: &[u32], lead: bool) {
@@ -704,39 +697,13 @@ impl Hooks for Engine {
     fn has_kv_store(&self) -> bool {
         self.kv_store.is_some()
     }
-    fn has_ple(&self) -> bool {
-        Engine::has_ple(self)
-    }
     fn hint_next_ple_local(&mut self, rows: Vec<Row>) {
         self.hint_next_ple_at(rows, false);
-    }
-    fn hint_ple_linear(&mut self, rows: Vec<Row>) {
-        Engine::hint_ple_linear(self, rows);
-    }
-    fn hint_ple_discard(&mut self, rows: Vec<Row>) {
-        Engine::hint_ple_discard(self, rows);
-    }
-    fn warm_ple(&mut self, rows: Vec<Row>) {
-        Engine::warm_ple(self, rows)
-    }
-    fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
-        self.require_synced()?;
-        Engine::sync_min(self, value)
     }
     fn kv_prefix_local(&self, tokens: &[u32], skip: usize) -> Option<(usize, usize)> {
         self.kv_store
             .as_ref()
             .map(|d| d.prefix_local(tokens, skip, false))
-    }
-    fn load_kv_pages(
-        &mut self,
-        pages: &[u32],
-        tokens: &[u32],
-        vram: usize,
-        count: usize,
-    ) -> Result<usize, Error> {
-        self.require_synced()?;
-        Engine::load_kv_pages(self, pages, tokens, vram, count)
     }
     fn load_kv_state(&mut self, slot: u32, tokens: &[u32], pages: usize) -> Result<bool, Error> {
         self.require_synced()?;
@@ -767,14 +734,6 @@ impl Hooks for Engine {
         self.bounded_local_end(rows, false);
         self.report();
         Ok(())
-    }
-
-    fn yoco_tail(&self) -> usize {
-        self.yoco_tail
-    }
-
-    fn yoco_tap_back(&self) -> usize {
-        self.yoco_tap_back
     }
 
     fn fill_early_local(&mut self, rows: &[Row]) -> Result<(), Error> {
@@ -872,13 +831,6 @@ impl Hooks for Engine {
         self.verify_picks(rows, picks, on_taps)
     }
 
-    fn vocab(&self) -> Option<usize> {
-        self.vocab
-    }
-
-    fn has_tree_verify(&self) -> bool {
-        Engine::has_tree_verify(self)
-    }
     fn step_tree_verify(
         &mut self,
         rows: &[Row],
@@ -889,10 +841,6 @@ impl Hooks for Engine {
         let (out, taps) = Engine::step_tree_verify(self, rows, rope_pos, tree_meta, picks, true)?;
         Ok((out, taps.expect("taps were asked for")))
     }
-    fn compact_kv(&mut self, slots: &[u32], src_pos: &[u32], dst_pos: &[u32]) -> Result<(), Error> {
-        Engine::compact_kv(self, slots, src_pos, dst_pos)
-    }
-
     fn prefill_pick(
         &mut self,
         rows: &[Row],
@@ -909,14 +857,6 @@ impl Hooks for Engine {
         peek: bool,
     ) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error> {
         self.logits_with(rows, picks, taps, peek, None)
-    }
-
-    fn bounded_chunk_cap(&self, slot: u32) -> Option<usize> {
-        Engine::bounded_chunk_cap(self, slot)
-    }
-
-    fn bounded_c_max(&self) -> Option<usize> {
-        Engine::bounded_c_max(self)
     }
 
     fn reset_bounded(&mut self, slot: u32) {

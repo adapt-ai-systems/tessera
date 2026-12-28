@@ -15,6 +15,10 @@ mod plan_test;
 mod runtime;
 #[cfg(test)]
 mod runtime_test;
+#[allow(dead_code)]
+mod transcode;
+#[cfg(test)]
+mod transcode_test;
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};

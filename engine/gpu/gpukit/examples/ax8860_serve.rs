@@ -408,8 +408,6 @@ struct Engine {
     state_active_zero: bool,
     diag: bool,
     dflash_trace: bool,
-    no_rec_swap: bool,
-    fold_to_state: bool,
     rope: Vec<u8>,
     ple: Option<PleConfig>,
     gguf_file: Option<std::fs::File>,
@@ -534,9 +532,8 @@ impl Engine {
                 }
             }
         }
-        if self.fold_to_state
-            && let (Some((src, ssz)), Some((dst, dsz))) =
-                (self.slots.gdn_state_fold, self.slots.gdn_state)
+        if let (Some((src, ssz)), Some((dst, dsz))) =
+            (self.slots.gdn_state_fold, self.slots.gdn_state)
         {
             let len = ssz.min(dsz);
             self.ctx.invalidate_cache(src, len)?;
@@ -545,23 +542,15 @@ impl Engine {
                 self.ctx.flush_cache(dst, len)?;
             }
         }
-        if self.no_rec_swap {
-            if let (Some((src, ssz)), Some((dst, dsz))) =
-                (self.slots.gdn_rec_out, self.slots.gdn_rec_in)
-            {
-                let len = ssz.min(dsz);
-                let _ = self.ctx.invalidate_cache(src, len);
-                if let (Some(sm), Some(dm)) = (self.ctx.mapped(src, len), self.ctx.mapped(dst, len))
-                {
-                    unsafe { std::ptr::copy_nonoverlapping(sm.as_ptr(), dm.as_ptr(), len) };
-                    let _ = self.ctx.flush_cache(dst, len);
-                }
-            }
-        } else if let (Some(in_i), Some(out_i)) =
-            (self.slots.gdn_rec_in_idx, self.slots.gdn_rec_out_idx)
+        if let (Some((src, ssz)), Some((dst, dsz))) =
+            (self.slots.gdn_rec_out, self.slots.gdn_rec_in)
         {
-            self.loop_in.swap(in_i, out_i);
-            std::mem::swap(&mut self.slots.gdn_rec_in, &mut self.slots.gdn_rec_out);
+            let len = ssz.min(dsz);
+            self.ctx.invalidate_cache(src, len)?;
+            if let (Some(sm), Some(dm)) = (self.ctx.mapped(src, len), self.ctx.mapped(dst, len)) {
+                unsafe { std::ptr::copy_nonoverlapping(sm.as_ptr(), dm.as_ptr(), len) };
+                self.ctx.flush_cache(dst, len)?;
+            }
         }
         Ok(())
     }
@@ -1378,8 +1367,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut state_active_zero = false;
     let mut diag = false;
     let mut dflash_trace = false;
-    let mut no_rec_swap = false;
-    let mut fold_to_state = false;
     let mut dfl_axmodel =
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dfl_step_fused_mxfp8.axmodel");
     let mut dflash_pack =
@@ -1399,8 +1386,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--state-active-zero" => state_active_zero = true,
             "--diag" => diag = true,
             "--dflash-trace" => dflash_trace = true,
-            "--no-rec-swap" => no_rec_swap = true,
-            "--fold-to-state" => fold_to_state = true,
             "--dfl-axmodel" => {
                 dfl_axmodel = PathBuf::from(args.next().ok_or("missing value for --dfl-axmodel")?)
             }
@@ -1892,8 +1877,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         state_active_zero,
         diag,
         dflash_trace,
-        no_rec_swap,
-        fold_to_state,
         rope,
         ple,
         gguf_file,

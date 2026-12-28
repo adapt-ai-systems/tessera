@@ -8,6 +8,12 @@ struct BankEntry {
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
+struct PackMap {
+    entries: Vec<BankEntry>,
+    by_name: std::collections::HashMap<String, usize>,
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
 struct CmmPool<'a> {
     ctx: &'a tessera_gpukit::ax8860::Context,
     ptrs: Vec<u64>,
@@ -44,12 +50,6 @@ impl Drop for CmmPool<'_> {
             self.ctx.free(ptr);
         }
     }
-}
-
-#[cfg(all(feature = "ax8860", target_os = "linux"))]
-struct PackMap {
-    entries: Vec<BankEntry>,
-    by_name: std::collections::HashMap<String, usize>,
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
@@ -181,9 +181,11 @@ fn bench_kernel_ms(
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::HashMap;
     use std::env;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::time::Instant;
     use tessera_gpukit::ax8860::Context;
     use tessera_gpukit::device::Device;
 
@@ -191,6 +193,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dfl_axmodel: Option<PathBuf> = None;
     let mut ver_head_axmodel: Option<PathBuf> = None;
     let mut kdir: Option<PathBuf> = None;
+    let mut run_round = false;
     let mut iters = 20usize;
     let mut warmup = 5usize;
 
@@ -215,6 +218,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     args.next().ok_or("missing value for --kdir")?,
                 ))
             }
+            "--run-round" => run_round = true,
             "--iters" => iters = args.next().ok_or("missing value for --iters")?.parse()?,
             "--warmup" => warmup = args.next().ok_or("missing value for --warmup")?.parse()?,
             other => return Err(format!("unexpected argument: {other}").into()),
@@ -248,12 +252,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let ptr = if bytes > 256 * 1024 * 1024 {
             pool.alloc_uncached(bytes)?
         } else {
-            pool.alloc_cached(bytes)?
+            let p = pool.alloc_cached(bytes)?;
+            ctx.zero(p, bytes)?;
+            ctx.flush_cache(p, bytes)?;
+            p
         };
-        if bytes <= 256 * 1024 * 1024 {
-            ctx.zero(ptr, bytes)?;
-            ctx.flush_cache(ptr, bytes)?;
-        }
         dfl_in.push(ptr);
     }
     let mut dfl_out = Vec::with_capacity(dfl_model.outputs().len());
@@ -284,7 +287,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let head_model = ctx.load_axmodel(&head_blob)?;
         drop(head_blob);
 
-        let mut head_in = Vec::with_capacity(head_model.inputs().len());
         let banks_json = kroot.join("qwen4exp-banks.json");
         let pack = if banks_json.exists() {
             parse_pack_entries(&banks_json)?
@@ -305,26 +307,101 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .collect()
             })
             .unwrap_or_default();
-        for (i, spec) in head_model.inputs().iter().enumerate() {
-            let bytes = spec.bytes.max(64) as usize;
-            let ptr = pool.alloc_cached(bytes)?;
-            if let Some(name) = head_names.get(i) {
+
+        let mut shared_banks: HashMap<String, u64> = HashMap::new();
+        let mut loop_model_opt = None;
+        let mut loop_in = Vec::new();
+        let mut loop_out = Vec::new();
+        if run_round {
+            let loop_blob = fs::read(kroot.join("verify8_loop40_1m.axmodel"))?;
+            let lm = ctx.load_axmodel(&loop_blob)?;
+            drop(loop_blob);
+            let ver_names: Vec<String> = manifest["kernels"]["ver_loop40"]["in"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v["name"].as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (i, spec) in lm.inputs().iter().enumerate() {
+                let bytes = spec.bytes.max(64) as usize;
+                let name = ver_names.get(i).map(String::as_str).unwrap_or("");
                 if let Some(&idx) = by_name.get(name) {
                     let b = &banks[idx];
-                    let file_path = if b.file.is_empty() {
-                        Path::new(kroot).join("qwen4exp-banks.bin")
-                    } else {
-                        Path::new(kroot).join(&b.file)
-                    };
-                    stream_bank(&ctx, &file_path, b.offset, b.bytes as usize, ptr)?;
-                } else {
-                    ctx.zero(ptr, bytes)?;
-                    ctx.flush_cache(ptr, bytes)?;
+                    if b.bytes as usize <= bytes {
+                        let ptr = pool.alloc_cached(bytes)?;
+                        let fp = if b.file.is_empty() {
+                            Path::new(kroot).join("qwen4exp-banks.bin")
+                        } else {
+                            Path::new(kroot).join(&b.file)
+                        };
+                        stream_bank(&ctx, &fp, b.offset, b.bytes as usize, ptr)?;
+                        shared_banks.insert(name.to_string(), ptr);
+                        loop_in.push(ptr);
+                        continue;
+                    }
                 }
-            } else {
-                ctx.zero(ptr, bytes)?;
-                ctx.flush_cache(ptr, bytes)?;
+                let ptr = if bytes > 256 * 1024 * 1024 {
+                    pool.alloc_uncached(bytes)?
+                } else {
+                    let p = pool.alloc_cached(bytes)?;
+                    ctx.zero(p, bytes)?;
+                    if name == "valid_tokens" || name == "query_count" {
+                        ctx.upload(p, &8i32.to_le_bytes())?;
+                    } else if name == "kv_length" {
+                        ctx.upload(p, &1i32.to_le_bytes())?;
+                    }
+                    ctx.flush_cache(p, bytes)?;
+                    p
+                };
+                loop_in.push(ptr);
             }
+            let out0_sz = lm.outputs()[0].bytes.max(64) as usize;
+            let out0 = pool.alloc_cached(out0_sz)?;
+            ctx.zero(out0, out0_sz)?;
+            ctx.flush_cache(out0, out0_sz)?;
+            loop_out.push(out0);
+            loop_model_opt = Some(lm);
+        }
+
+        let mut head_in = Vec::with_capacity(head_model.inputs().len());
+        for (i, spec) in head_model.inputs().iter().enumerate() {
+            let bytes = spec.bytes.max(64) as usize;
+            let loop_out_sz = loop_model_opt
+                .as_ref()
+                .map_or(0, |m| m.outputs()[0].bytes.max(64) as usize);
+            if i == 0 && !loop_out.is_empty() && bytes <= loop_out_sz {
+                head_in.push(loop_out[0]);
+                continue;
+            }
+            if let Some(name) = head_names.get(i) {
+                if let Some(&shared) = shared_banks.get(name) {
+                    head_in.push(shared);
+                    continue;
+                }
+                if let Some(&idx) = by_name.get(name) {
+                    let b = &banks[idx];
+                    if b.bytes as usize <= bytes {
+                        let ptr = pool.alloc_cached(bytes)?;
+                        let file_path = if b.file.is_empty() {
+                            Path::new(kroot).join("qwen4exp-banks.bin")
+                        } else {
+                            Path::new(kroot).join(&b.file)
+                        };
+                        stream_bank(&ctx, &file_path, b.offset, b.bytes as usize, ptr)?;
+                        head_in.push(ptr);
+                        continue;
+                    }
+                    eprintln!(
+                        "  note: ver_head in[{i:02}] {name} size {bytes} < bank {}, zeroed",
+                        b.bytes
+                    );
+                }
+            }
+            let ptr = pool.alloc_cached(bytes)?;
+            ctx.zero(ptr, bytes)?;
+            ctx.flush_cache(ptr, bytes)?;
             head_in.push(ptr);
         }
         let mut head_out = Vec::with_capacity(head_model.outputs().len());
@@ -347,14 +424,41 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             head_model.inputs().len(),
             head_model.outputs().len()
         );
-        let round_ms = 18.71 + h_med + dfl_med;
-        println!(
-            "ROUND EST (18.71 + {h_med:.2} + {dfl_med:.2}) = {round_ms:.2} ms -> @1.95: {:.2} tok/s | @2.50: {:.2} tok/s | @3.00: {:.2} tok/s | @4.00: {:.2} tok/s",
-            1.95 * 1e3 / round_ms,
-            2.50 * 1e3 / round_ms,
-            3.00 * 1e3 / round_ms,
-            4.00 * 1e3 / round_ms
-        );
+        if let Some(ref lm) = loop_model_opt {
+            for _ in 0..warmup {
+                ctx.run_sync(lm, &loop_in, &loop_out)?;
+                ctx.run_sync(&head_model, &head_in, &head_out)?;
+                ctx.run_sync(&dfl_model, &dfl_in, &dfl_out)?;
+            }
+            let mut r_us = Vec::with_capacity(iters.max(1));
+            for _ in 0..iters.max(1) {
+                let t0 = Instant::now();
+                ctx.run_sync(lm, &loop_in, &loop_out)?;
+                ctx.run_sync(&head_model, &head_in, &head_out)?;
+                ctx.run_sync(&dfl_model, &dfl_in, &dfl_out)?;
+                r_us.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            r_us.sort_by(|a, b| a.total_cmp(b));
+            let r_min = r_us[0] / 1e3;
+            let r_med = r_us[r_us.len() / 2] / 1e3;
+            let r_p95 = r_us[(r_us.len() * 95) / 100] / 1e3;
+            println!(
+                "ROUND WALL (loop40+head+dfl) | min={r_min:.2}ms med={r_med:.2}ms p95={r_p95:.2}ms -> @1.95: {:.2} tok/s | @2.50: {:.2} tok/s | @3.00: {:.2} tok/s | @4.00: {:.2} tok/s",
+                1.95 * 1e3 / r_med,
+                2.50 * 1e3 / r_med,
+                3.00 * 1e3 / r_med,
+                4.00 * 1e3 / r_med
+            );
+        } else {
+            let round_ms = 18.71 + h_med + dfl_med;
+            println!(
+                "ROUND EST (18.71 + {h_med:.2} + {dfl_med:.2}) = {round_ms:.2} ms -> @1.95: {:.2} tok/s | @2.50: {:.2} tok/s | @3.00: {:.2} tok/s | @4.00: {:.2} tok/s",
+                1.95 * 1e3 / round_ms,
+                2.50 * 1e3 / round_ms,
+                3.00 * 1e3 / round_ms,
+                4.00 * 1e3 / round_ms
+            );
+        }
     }
     Ok(())
 }

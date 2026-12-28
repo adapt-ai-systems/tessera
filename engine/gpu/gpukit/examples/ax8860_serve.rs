@@ -47,9 +47,20 @@ impl Drop for CmmPool<'_> {
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
+struct StepSlots {
+    positions: Option<(u64, usize)>,
+    kv_length: Option<(u64, usize)>,
+    query_count: Option<(u64, usize)>,
+    q_cos: Option<(u64, usize)>,
+    q_sin: Option<(u64, usize)>,
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
 struct Engine {
     ctx: tessera_gpukit::ax8860::Context,
     dflash: bool,
+    rope: Vec<u8>,
+    slots: StepSlots,
     loop_model: tessera_gpukit::ax8860::Kernel,
     loop_in: Vec<u64>,
     loop_out: Vec<u64>,
@@ -64,10 +75,47 @@ struct Engine {
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 impl Engine {
-    fn step(&self) -> Result<(f64, i32), Box<dyn std::error::Error>> {
+    fn write_step_state(&self, pos: i32, kv_len: i32) -> Result<(), Box<dyn std::error::Error>> {
+        use tessera_gpukit::device::Device;
+        let q: i32 = if self.dflash { 8 } else { 1 };
+        if let Some((ptr, sz)) = self.slots.kv_length {
+            self.ctx.upload(ptr, &kv_len.to_le_bytes())?;
+            self.ctx.flush_cache(ptr, sz)?;
+        }
+        if let Some((ptr, sz)) = self.slots.query_count {
+            self.ctx.upload(ptr, &q.to_le_bytes())?;
+            self.ctx.flush_cache(ptr, sz)?;
+        }
+        if let Some((ptr, sz)) = self.slots.positions {
+            let mut bytes = Vec::with_capacity((q as usize) * 4);
+            for off in 0..q {
+                bytes.extend_from_slice(&(pos + off).to_le_bytes());
+            }
+            let take = bytes.len().min(sz);
+            self.ctx.upload(ptr, &bytes[..take])?;
+            self.ctx.flush_cache(ptr, sz)?;
+        }
+        if !self.rope.is_empty() {
+            let half = self.rope.len() / 2;
+            if let Some((ptr, sz)) = self.slots.q_cos {
+                let take = sz.min(half);
+                self.ctx.upload(ptr, &self.rope[..take])?;
+                self.ctx.flush_cache(ptr, sz)?;
+            }
+            if let Some((ptr, sz)) = self.slots.q_sin {
+                let take = sz.min(half);
+                self.ctx.upload(ptr, &self.rope[half..half + take])?;
+                self.ctx.flush_cache(ptr, sz)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn step(&self, pos: i32, kv_len: i32) -> Result<(f64, i32), Box<dyn std::error::Error>> {
         use std::time::Instant;
         use tessera_gpukit::device::Device;
 
+        self.write_step_state(pos, kv_len)?;
         let t0 = Instant::now();
         self.ctx
             .run_sync(&self.loop_model, &self.loop_in, &self.loop_out)?;
@@ -103,6 +151,23 @@ impl Engine {
         }
         Ok((elapsed_ms, argmax))
     }
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+fn tokenize_basic(text: &str) -> Vec<u32> {
+    let mut tokens = Vec::new();
+    for word in text.split_whitespace() {
+        let mut h = 2166136261u32;
+        for b in word.bytes() {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(16777619);
+        }
+        tokens.push((h % 248_000) + 1);
+    }
+    if tokens.is_empty() {
+        tokens.push(1);
+    }
+    tokens
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
@@ -259,7 +324,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     use std::fs;
     use std::io::Write;
     use std::net::TcpListener;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::time::Instant;
     use tessera_gpukit::ax8860::Context;
     use tessera_gpukit::device::Device;
@@ -294,9 +359,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(kdir.join("manifest.json"))?)?;
     let banks = load_bank_map(&kdir.join("qwen4exp-banks.json"))?;
+    let rope_path = kdir.join("rope.bin");
+    let rope = if rope_path.exists() {
+        fs::read(&rope_path)?
+    } else {
+        Vec::new()
+    };
     let ctx_ref: &'static Context = Box::leak(Box::new(Context::new(0)?));
     let mut pool = CmmPool::new(ctx_ref);
     let mut shared: HashMap<String, u64> = HashMap::new();
+    let mut slots = StepSlots {
+        positions: None,
+        kv_length: None,
+        query_count: None,
+        q_cos: None,
+        q_sin: None,
+    };
 
     let t_load = Instant::now();
     let (loop_file, loop_key) = if dflash {
@@ -332,13 +410,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             let p = pool.alloc_cached(bytes)?;
             ctx_ref.zero(p, bytes)?;
-            if name == "kv_length" {
-                ctx_ref.upload(p, &1i32.to_le_bytes())?;
-            } else if name == "query_count" || name == "valid_tokens" {
-                let q = if dflash { 8i32 } else { 1i32 };
-                ctx_ref.upload(p, &q.to_le_bytes())?;
-            }
             ctx_ref.flush_cache(p, bytes)?;
+            match name {
+                "positions" => slots.positions = Some((p, bytes)),
+                "kv_length" => slots.kv_length = Some((p, bytes)),
+                "query_count" | "valid_tokens" => slots.query_count = Some((p, bytes)),
+                "q_cos" => slots.q_cos = Some((p, bytes)),
+                "q_sin" => slots.q_sin = Some((p, bytes)),
+                _ => {}
+            }
             p
         };
         loop_in.push(ptr);
@@ -450,9 +530,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         dfl_model = Some(dm);
     }
 
+    let rope_bytes = rope.len();
     let engine = Engine {
         ctx: ctx_ref.clone(),
         dflash,
+        rope,
+        slots,
         loop_model,
         loop_in,
         loop_out,
@@ -468,9 +551,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mode = if dflash { "dflash" } else { "decode" };
     let bind_addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&bind_addr)?;
-    let _ = Path::new(&bind_addr);
     eprintln!(
-        "ax8860_serve ready on http://{bind_addr} mode={mode} load={:.2}s",
+        "ax8860_serve ready on http://{bind_addr} mode={mode} rope_bytes={rope_bytes} load={:.2}s",
         t_load.elapsed().as_secs_f64()
     );
 
@@ -489,7 +571,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match (method.as_str(), path.as_str()) {
             ("GET", "/health") => {
                 let resp = format!(
-                    "{{\"status\":\"ok\",\"backend\":\"ax8860\",\"model\":\"qwen4-35b-a3b-nvfp4\",\"mode\":\"{mode}\"}}"
+                    "{{\"status\":\"ok\",\"backend\":\"ax8860\",\"model\":\"qwen4-35b-a3b-nvfp4\",\"mode\":\"{mode}\",\"rope_bytes\":{rope_bytes}}}"
                 );
                 let _ = write_http(&mut stream, "200 OK", "application/json", &resp);
             }
@@ -503,6 +585,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 let _ = write_http(&mut stream, "200 OK", "text/plain", &resp);
             }
+            ("POST", "/tokenize") => {
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let text = req
+                    .get("content")
+                    .or_else(|| req.get("prompt"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let tokens = tokenize_basic(text);
+                let resp = serde_json::json!({ "tokens": tokens }).to_string();
+                let _ = write_http(&mut stream, "200 OK", "application/json", &resp);
+            }
             ("POST", "/v1/chat/completions") => {
                 let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
                 let max_tokens = req
@@ -513,8 +606,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let stream_mode = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
                 let mut total_ms = 0.0f64;
                 let mut ids = Vec::with_capacity(max_tokens);
-                for _ in 0..max_tokens {
-                    let (ms, tok_id) = engine.step()?;
+                let step_inc = if dflash { 8i32 } else { 1i32 };
+                for step_i in 0..max_tokens {
+                    let pos = (step_i as i32) * step_inc;
+                    let (ms, tok_id) = engine.step(pos, pos + step_inc)?;
                     total_ms += ms;
                     ids.push(tok_id);
                 }

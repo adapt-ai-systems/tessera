@@ -358,6 +358,7 @@ struct StepSlots {
     ple_embd: Option<(u64, usize)>,
     state_active: Option<(u64, usize)>,
     positions: Option<(u64, usize)>,
+    prefix: Option<(u64, usize)>,
     kv_length: Option<(u64, usize)>,
     query_count: Option<(u64, usize)>,
     valid_tokens: Option<(u64, usize)>,
@@ -507,25 +508,21 @@ impl Engine {
         if let (Some((src, ssz)), Some((dst, dsz))) =
             (self.slots.qsa_tail_rows_out, self.slots.qsa_raw_tail)
         {
-            let slice_bytes = 4 * 128 * 2;
-            if ssz >= 8 * 10 * slice_bytes && dsz >= 10 * 4096 * slice_bytes {
-                self.ctx.invalidate_cache(src, 8 * 10 * slice_bytes)?;
+            let row_bytes = 10 * 4 * 128 * 2;
+            if ssz >= 8 * row_bytes && dsz >= 4096 * row_bytes {
+                self.ctx.invalidate_cache(src, 8 * row_bytes)?;
                 if let (Some(sm), Some(dm)) = (
-                    self.ctx.mapped(src, 8 * 10 * slice_bytes),
+                    self.ctx.mapped(src, 8 * row_bytes),
                     self.ctx.mapped(dst, dsz),
                 ) {
-                    let s =
-                        unsafe { std::slice::from_raw_parts(sm.as_ptr(), 8 * 10 * slice_bytes) };
+                    let s = unsafe { std::slice::from_raw_parts(sm.as_ptr(), 8 * row_bytes) };
                     let d = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dsz) };
                     for r in 0..n_acc {
-                        let blk = ((base_pos + r as i32).max(0) / 256) as usize % 4096;
-                        for layer in 0..10usize {
-                            let s_off = (r * 10 + layer) * slice_bytes;
-                            let d_off = (layer * 4096 + blk) * slice_bytes;
-                            d[d_off..d_off + slice_bytes]
-                                .copy_from_slice(&s[s_off..s_off + slice_bytes]);
-                            self.ctx.flush_cache(dst + d_off as u64, slice_bytes)?;
-                        }
+                        let page = ((base_pos + r as i32).max(0) / 256) as usize % 4096;
+                        let s_off = r * row_bytes;
+                        let d_off = page * row_bytes;
+                        d[d_off..d_off + row_bytes].copy_from_slice(&s[s_off..s_off + row_bytes]);
+                        self.ctx.flush_cache(dst + d_off as u64, row_bytes)?;
                     }
                 }
             }
@@ -660,6 +657,10 @@ impl Engine {
             self.ctx.upload(ptr, &bytes[..take])?;
             self.ctx.flush_cache(ptr, sz)?;
         }
+        if let Some((ptr, sz)) = self.slots.prefix {
+            self.ctx.upload(ptr, &pos.to_le_bytes())?;
+            self.ctx.flush_cache(ptr, sz)?;
+        }
         if let Some((ptr, sz)) = self.slots.kv_length {
             let eff_kv = (pos + q).max(kv_len);
             self.ctx.upload(ptr, &eff_kv.to_le_bytes())?;
@@ -675,7 +676,8 @@ impl Engine {
         }
         if let Some((ptr, sz)) = self.slots.gdn_accept {
             let mut bytes = [0u8; 32];
-            for k in 0..prev_accepted.min(8) {
+            if prev_accepted > 0 {
+                let k = (prev_accepted - 1).min(7);
                 bytes[k * 4..k * 4 + 4].copy_from_slice(&1.0f32.to_le_bytes());
             }
             let take = bytes.len().min(sz);
@@ -683,19 +685,21 @@ impl Engine {
             self.ctx.flush_cache(ptr, sz)?;
         }
         if let Some((ptr, sz)) = self.slots.positions {
-            let mut bytes = Vec::with_capacity((q as usize) * 4);
-            for off in 0..q {
-                bytes.extend_from_slice(&(pos + off).to_le_bytes());
+            let n_pos = if self.dflash { 8i32 } else { 1i32 };
+            let mut bytes = Vec::with_capacity((n_pos as usize) * 4);
+            for off in 0..n_pos {
+                bytes.extend_from_slice(&(pos + off.min(q - 1)).to_le_bytes());
             }
             let take = bytes.len().min(sz);
             self.ctx.upload(ptr, &bytes[..take])?;
             self.ctx.flush_cache(ptr, sz)?;
         }
         if let Some((ptr, sz)) = self.slots.cache_location {
-            let mut bytes = Vec::with_capacity((q as usize) * 4);
-            for off in 0..q {
-                bytes.extend_from_slice(&(pos + off).to_le_bytes());
-            }
+            let page = pos.max(0) / 256;
+            let page_off = pos.max(0) % 256;
+            let mut bytes = [0u8; 8];
+            bytes[0..4].copy_from_slice(&page.to_le_bytes());
+            bytes[4..8].copy_from_slice(&page_off.to_le_bytes());
             let take = bytes.len().min(sz);
             self.ctx.upload(ptr, &bytes[..take])?;
             self.ctx.flush_cache(ptr, sz)?;
@@ -729,15 +733,16 @@ impl Engine {
                     }
                 }
             }
-            let write_len = (q as usize) * 64;
+            let n_rope = if self.dflash { 8i32 } else { 1i32 };
+            let write_len = (n_rope as usize) * 64;
             if let Some((ptr, sz)) = self.slots.q_cos {
                 let take = write_len.min(sz);
                 if let Some(m) = self.ctx.mapped(ptr, take) {
                     let dst = unsafe { std::slice::from_raw_parts_mut(m.as_ptr(), take) };
-                    for off in 0..q {
+                    for off in 0..n_rope {
                         let base = (off as usize) * 64;
                         if base + 64 <= take {
-                            let row = ((pos + off).max(0) as usize) % ROPE_POSITIONS;
+                            let row = ((pos + off.min(q - 1)).max(0) as usize) % ROPE_POSITIONS;
                             let c_off = row * ROPE_ROW_F32_BYTES;
                             dst[base..base + 64].copy_from_slice(&f32_row_to_bf16_bytes(
                                 &self.rope[c_off..c_off + ROPE_ROW_F32_BYTES],
@@ -751,10 +756,10 @@ impl Engine {
                 let take = write_len.min(sz);
                 if let Some(m) = self.ctx.mapped(ptr, take) {
                     let dst = unsafe { std::slice::from_raw_parts_mut(m.as_ptr(), take) };
-                    for off in 0..q {
+                    for off in 0..n_rope {
                         let base = (off as usize) * 64;
                         if base + 64 <= take {
-                            let row = ((pos + off).max(0) as usize) % ROPE_POSITIONS;
+                            let row = ((pos + off.min(q - 1)).max(0) as usize) % ROPE_POSITIONS;
                             let s_off = ROPE_HALF_BYTES + row * ROPE_ROW_F32_BYTES;
                             dst[base..base + 64].copy_from_slice(&f32_row_to_bf16_bytes(
                                 &self.rope[s_off..s_off + ROPE_ROW_F32_BYTES],
@@ -1481,6 +1486,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ple_embd: None,
         state_active: None,
         positions: None,
+        prefix: None,
         kv_length: None,
         query_count: None,
         valid_tokens: None,
@@ -1583,6 +1589,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "ple_embd" => slots.ple_embd = Some((p, bytes)),
                 "state_active" => slots.state_active = Some((p, bytes)),
                 "positions" => slots.positions = Some((p, bytes)),
+                "prefix" => slots.prefix = Some((p, bytes)),
                 "kv_length" => slots.kv_length = Some((p, bytes)),
                 "query_count" => slots.query_count = Some((p, bytes)),
                 "valid_tokens" => slots.valid_tokens = Some((p, bytes)),

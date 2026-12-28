@@ -520,7 +520,7 @@ impl Engine {
                         unsafe { std::slice::from_raw_parts(sm.as_ptr(), 8 * 10 * slice_bytes) };
                     let d = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dsz) };
                     for r in 0..n_acc {
-                        let blk = ((base_pos + r as i32).max(0) / 4) as usize % 4096;
+                        let blk = ((base_pos + r as i32).max(0) / 256) as usize % 4096;
                         for layer in 0..10usize {
                             let s_off = (r * 10 + layer) * slice_bytes;
                             let d_off = (layer * 4096 + blk) * slice_bytes;

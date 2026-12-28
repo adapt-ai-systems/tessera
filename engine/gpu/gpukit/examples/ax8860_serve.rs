@@ -419,6 +419,35 @@ impl Engine {
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
 
+        if !self.dflash && pos <= 6 {
+            let mut in_stat = (0.0f32, 0.0f32, 0usize, 0usize);
+            if let Some((in0, sz)) = self.slots.res_in {
+                let mut raw = vec![0u8; sz];
+                self.ctx.download(in0, &mut raw)?;
+                in_stat = f32_stats(&raw);
+            }
+            let mut res_stat = (0.0f32, 0.0f32, 0usize, 0usize);
+            if let Some(&loop_out0) = self.loop_out.first() {
+                let sz = self.loop_model.outputs()[0].bytes.max(64) as usize;
+                self.ctx.invalidate_cache(loop_out0, sz)?;
+                let mut raw = vec![0u8; sz];
+                self.ctx.download(loop_out0, &mut raw)?;
+                res_stat = f32_stats(&raw);
+            }
+            let active = if pos > 0 { 1.0f32 } else { 0.0f32 };
+            eprintln!(
+                "  [diag] pos={pos} kv_len={kv_len} tok={tok_id} active={active} res_in=({:.3},{:.3},nan={},nz={}) res_out=({:.3},{:.3},nan={},nz={})",
+                in_stat.0,
+                in_stat.1,
+                in_stat.2,
+                in_stat.3,
+                res_stat.0,
+                res_stat.1,
+                res_stat.2,
+                res_stat.3
+            );
+        }
+
         let mut argmax = 0i32;
         if let Some(&out0) = self.head_out.first() {
             let sz = self.head_model.outputs()[0].bytes.max(64) as usize;
@@ -439,11 +468,43 @@ impl Engine {
                             argmax = idx as i32;
                         }
                     }
+                    if pos <= 6 {
+                        let st = f32_stats(&raw);
+                        eprintln!(
+                            "  [diag] pos={pos} logits=(min={:.4},max={:.4},nan={},nz={}) argmax={argmax} best={best_v:.5}",
+                            st.0, st.1, st.2, st.3
+                        );
+                    }
                 }
             }
         }
         Ok((elapsed_ms, argmax))
     }
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+fn f32_stats(raw: &[u8]) -> (f32, f32, usize, usize) {
+    let mut mn = f32::INFINITY;
+    let mut mx = f32::NEG_INFINITY;
+    let mut nan = 0usize;
+    let mut nz = 0usize;
+    for c in raw.as_chunks::<4>().0 {
+        let v = f32::from_le_bytes(*c);
+        if v.is_nan() {
+            nan += 1;
+        } else {
+            if v < mn {
+                mn = v;
+            }
+            if v > mx {
+                mx = v;
+            }
+            if v != 0.0 {
+                nz += 1;
+            }
+        }
+    }
+    (mn, mx, nan, nz)
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]

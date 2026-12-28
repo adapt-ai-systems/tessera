@@ -371,6 +371,7 @@ struct StepSlots {
     gdn_state_sel: Option<(u64, usize)>,
     gdn_conv_sel: Option<(u64, usize)>,
     qsa_raw_tail: Option<(u64, usize)>,
+    qsa_tail_rows_out: Option<(u64, usize)>,
     ple_tmp: Option<(u64, usize)>,
     feat_out: Option<(u64, usize)>,
     feat_rows_out: Option<(u64, usize)>,
@@ -403,6 +404,7 @@ struct Engine {
     dflash: bool,
     state_active_zero: bool,
     diag: bool,
+    dflash_trace: bool,
     rope: Vec<u8>,
     ple: Option<PleConfig>,
     gguf_file: Option<std::fs::File>,
@@ -436,6 +438,7 @@ impl Engine {
             self.slots.gdn_state_sel,
             self.slots.gdn_conv_sel,
             self.slots.qsa_raw_tail,
+            self.slots.qsa_tail_rows_out,
             self.slots.ple_tmp,
             self.slots.feat_out,
             self.slots.feat_rows_out,
@@ -481,6 +484,23 @@ impl Engine {
         {
             let stride = dsz;
             let off = k * stride;
+            if off + stride <= ssz {
+                let _ = self.ctx.invalidate_cache(src + off as u64, stride);
+                if let (Some(sm), Some(dm)) =
+                    (self.ctx.mapped(src, ssz), self.ctx.mapped(dst, stride))
+                {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(sm.as_ptr().add(off), dm.as_ptr(), stride)
+                    };
+                    let _ = self.ctx.flush_cache(dst, stride);
+                }
+            }
+        }
+        if let (Some((src, ssz)), Some((dst, dsz))) =
+            (self.slots.qsa_tail_rows_out, self.slots.qsa_raw_tail)
+        {
+            let stride = if ssz >= 8 * dsz { dsz } else { ssz.min(dsz) };
+            let off = if ssz >= 8 * dsz { k * stride } else { 0 };
             if off + stride <= ssz {
                 let _ = self.ctx.invalidate_cache(src + off as u64, stride);
                 if let (Some(sm), Some(dm)) =
@@ -686,6 +706,19 @@ impl Engine {
         Ok(())
     }
 
+    fn read_draft_score0(&self) -> f32 {
+        use tessera_gpukit::device::Device;
+        let Some(&ptr) = self.dfl_out.get(5) else {
+            return 0.0;
+        };
+        let _ = self.ctx.invalidate_cache(ptr, 4);
+        if let Some(m) = self.ctx.mapped(ptr, 4) {
+            let s = unsafe { std::slice::from_raw_parts(m.as_ptr(), 4) };
+            return f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        }
+        0.0
+    }
+
     fn read_draft_tokens(&self, mask_id: u32) -> [u32; 7] {
         use tessera_gpukit::device::Device;
         let mut out = [mask_id; 7];
@@ -733,12 +766,17 @@ impl Engine {
                     let src = unsafe { std::slice::from_raw_parts(sm.as_ptr(), dst_sz) };
                     let dst = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dst_sz) };
                     let row_bytes = 2048 * 2;
+                    let valid_r = inj_len.clamp(1, 8);
                     for l in 0..5usize {
                         for r in 0..8usize {
-                            let s_off = (l * 8 + r) * row_bytes;
                             let d_off = (r * 5 + l) * row_bytes;
-                            dst[d_off..d_off + row_bytes]
-                                .copy_from_slice(&src[s_off..s_off + row_bytes]);
+                            if r < valid_r {
+                                let s_off = (l * 8 + r) * row_bytes;
+                                dst[d_off..d_off + row_bytes]
+                                    .copy_from_slice(&src[s_off..s_off + row_bytes]);
+                            } else {
+                                dst[d_off..d_off + row_bytes].fill(0);
+                            }
                         }
                     }
                     let _ = self.ctx.flush_cache(dst_ptr, dst_sz);
@@ -1244,6 +1282,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dflash = false;
     let mut state_active_zero = false;
     let mut diag = false;
+    let mut dflash_trace = false;
     let mut dfl_axmodel =
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dfl_step_fused_mxfp8.axmodel");
     let mut dflash_pack =
@@ -1262,6 +1301,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--dflash" => dflash = true,
             "--state-active-zero" => state_active_zero = true,
             "--diag" => diag = true,
+            "--dflash-trace" => dflash_trace = true,
             "--dfl-axmodel" => {
                 dfl_axmodel = PathBuf::from(args.next().ok_or("missing value for --dfl-axmodel")?)
             }
@@ -1328,6 +1368,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         gdn_state_sel: None,
         gdn_conv_sel: None,
         qsa_raw_tail: None,
+        qsa_tail_rows_out: None,
         ple_tmp: None,
         feat_out: None,
         feat_rows_out: None,
@@ -1424,6 +1465,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "gdn_state_sel" => slots.gdn_state_sel = Some((p, bytes)),
                 "gdn_conv_sel" => slots.gdn_conv_sel = Some((p, bytes)),
                 "qsa_raw_tail" => slots.qsa_raw_tail = Some((p, bytes)),
+                "qsa_tail_rows_out" => slots.qsa_tail_rows_out = Some((p, bytes)),
                 "ple_tmp" => slots.ple_tmp = Some((p, bytes)),
                 "feat_out" => slots.feat_out = Some((p, bytes)),
                 "feat_rows_out" => slots.feat_rows_out = Some((p, bytes)),
@@ -1723,6 +1765,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         dflash,
         state_active_zero,
         diag,
+        dflash_trace,
         rope,
         ple,
         gguf_file,
@@ -1865,7 +1908,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         next_draft =
                             engine.run_dflash_draft(pos, n_acc, new_anchor, MASK_TOKEN_ID)?;
                         let ms = ms + t_dfl.elapsed().as_secs_f64() * 1e3;
-                        if round_idx <= 3 {
+                        if engine.dflash_trace {
+                            let s0 = engine.read_draft_score0();
+                            let v4: Vec<i32> = verify_ids.iter().copied().take(4).collect();
+                            let d4: &[u32] = &draft[..4];
+                            eprintln!(
+                                "  [trace] round={round_idx} pos={pos} acc={n_acc}/8 tok={new_anchor} score={s0:.2} ver={v4:?} draft={d4:?}"
+                            );
+                        } else if round_idx <= 3 {
                             eprintln!(
                                 "  [dflash] round={round_idx} draft={draft:?} ver={verify_ids:?}"
                             );

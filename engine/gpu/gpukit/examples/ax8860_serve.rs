@@ -378,6 +378,8 @@ struct StepSlots {
     gdn_conv_rows: [Option<(u64, usize)>; 8],
     gdn_rec_in: Option<(u64, usize)>,
     gdn_rec_out: Option<(u64, usize)>,
+    gdn_rec_in_idx: Option<usize>,
+    gdn_rec_out_idx: Option<usize>,
     cache_location: Option<(u64, usize)>,
 }
 
@@ -461,7 +463,7 @@ impl Engine {
         Ok(())
     }
 
-    fn commit_verify_state(&self, accepted: usize) {
+    fn commit_verify_state(&mut self, accepted: usize) {
         use tessera_gpukit::device::Device;
         let k = accepted.clamp(1, 8) - 1;
         if let (Some((src, ssz)), Some((dst, dsz))) =
@@ -491,15 +493,10 @@ impl Engine {
                 }
             }
         }
-        if let (Some((src, ssz)), Some((dst, dsz))) =
-            (self.slots.gdn_rec_out, self.slots.gdn_rec_in)
-        {
-            let len = ssz.min(dsz);
-            let _ = self.ctx.invalidate_cache(src, len);
-            if let (Some(sm), Some(dm)) = (self.ctx.mapped(src, len), self.ctx.mapped(dst, len)) {
-                unsafe { std::ptr::copy_nonoverlapping(sm.as_ptr(), dm.as_ptr(), len) };
-                let _ = self.ctx.flush_cache(dst, len);
-            }
+        // O(1) zero-copy swap of gdn_rec_in <-> gdn_rec_out (avoids 8.14 MB memcpy/round)
+        if let (Some(in_i), Some(out_i)) = (self.slots.gdn_rec_in_idx, self.slots.gdn_rec_out_idx) {
+            self.loop_in.swap(in_i, out_i);
+            std::mem::swap(&mut self.slots.gdn_rec_in, &mut self.slots.gdn_rec_out);
         }
     }
 
@@ -838,8 +835,8 @@ impl Engine {
                         let d_off = (h * 2048 + win_pos) * row_bytes;
                         dst[d_off..d_off + slice_bytes]
                             .copy_from_slice(&src[s_off..s_off + slice_bytes]);
+                        let _ = self.ctx.flush_cache(d_ptr + d_off as u64, slice_bytes);
                     }
-                    let _ = self.ctx.flush_cache(d_ptr, d_sz);
                 }
             }
         }
@@ -1338,6 +1335,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         gdn_conv_rows: [None; 8],
         gdn_rec_in: None,
         gdn_rec_out: None,
+        gdn_rec_in_idx: None,
+        gdn_rec_out_idx: None,
         cache_location: None,
     };
 
@@ -1429,8 +1428,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "feat_out" => slots.feat_out = Some((p, bytes)),
                 "feat_rows_out" => slots.feat_rows_out = Some((p, bytes)),
                 "ple_state_rows_out" => slots.ple_state_rows_out = Some((p, bytes)),
-                "gdn_rec_in" => slots.gdn_rec_in = Some((p, bytes)),
-                "gdn_rec_out" => slots.gdn_rec_out = Some((p, bytes)),
+                "gdn_rec_in" => {
+                    slots.gdn_rec_in = Some((p, bytes));
+                    slots.gdn_rec_in_idx = Some(i);
+                }
+                "gdn_rec_out" => {
+                    slots.gdn_rec_out = Some((p, bytes));
+                    slots.gdn_rec_out_idx = Some(i);
+                }
                 "gdn_conv_row0" => slots.gdn_conv_rows[0] = Some((p, bytes)),
                 "gdn_conv_row1" => slots.gdn_conv_rows[1] = Some((p, bytes)),
                 "gdn_conv_row2" => slots.gdn_conv_rows[2] = Some((p, bytes)),
@@ -1530,7 +1535,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dfl_model = None;
     let mut dfl_in = Vec::new();
     let mut dfl_out = Vec::new();
-    let mut inj_model = None;
+    let mut _inj_model = None;
     let mut inj_in = Vec::new();
     let mut inj_out = Vec::new();
     if dflash {
@@ -1707,13 +1712,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 im.inputs().len(),
                 im.outputs().len()
             );
-            inj_model = Some(im);
+            _inj_model = Some(im);
         }
     }
 
     let rope_bytes = rope.len();
     let gguf_file = gguf_path.as_ref().and_then(|p| fs::File::open(p).ok());
-    let engine = Engine {
+    let mut engine = Engine {
         ctx: ctx_ref.clone(),
         dflash,
         state_active_zero,
@@ -1731,7 +1736,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         dfl_model,
         dfl_in,
         dfl_out,
-        inj_model,
+        inj_model: None,
         inj_in,
         inj_out,
         ver_probe,

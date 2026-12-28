@@ -451,6 +451,13 @@ impl Engine {
             self.ctx.zero(slot.0, slot.1)?;
             let _ = self.ctx.flush_cache(slot.0, slot.1);
         }
+        if self.dfl_in.len() >= 9 {
+            for &idx in &[7usize, 8usize] {
+                let sz = 5 * 2 * 2048 * 128 * 2;
+                let _ = self.ctx.zero(self.dfl_in[idx], sz);
+                let _ = self.ctx.flush_cache(self.dfl_in[idx], sz);
+            }
+        }
         Ok(())
     }
 
@@ -795,9 +802,12 @@ impl Engine {
                         let neg = (-1.0e4f32).to_le_bytes();
                         let zero = 0.0f32.to_le_bytes();
                         let win_valid = (pos.max(0) as usize).min(2048);
+                        let inj_valid = toks.len().clamp(1, 8);
                         for r in 0..8usize {
                             for c in 0..2064usize {
-                                let valid = c < win_valid || (2048..2056).contains(&c) || c >= 2056;
+                                let valid = c < win_valid
+                                    || (2048..2048 + inj_valid).contains(&c)
+                                    || c >= 2056;
                                 let off = (r * 2064 + c) * 4;
                                 dst[off..off + 4].copy_from_slice(if valid { &zero } else { &neg });
                             }
@@ -833,10 +843,10 @@ impl Engine {
                 }
             }
             self.ctx.run_sync(dfl, &self.dfl_in, &self.dfl_out)?;
-            // Copy dfl_out[00/01] [5, 2, 8, 128] bf16 -> k_cache/v_cache [5, 2, 2048, 128] at pos%2048
+            // Copy only accepted rows (0..prev_accepted.max(1)) into k_cache/v_cache
             if self.dfl_in.len() >= 9 && self.dfl_out.len() >= 2 {
                 let win_pos = (pos.max(0) as usize) % 2048;
-                let max_rows = 8.min(2048 - win_pos);
+                let max_rows = prev_accepted.clamp(1, 8).min(2048 - win_pos);
                 let row_bytes = 128 * 2;
                 let slice_bytes = max_rows * row_bytes;
                 for (out_i, in_i) in [(0usize, 7usize), (1usize, 8usize)] {

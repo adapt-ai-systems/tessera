@@ -1,5 +1,8 @@
 //! AX8860P NPU backend. `libax_sys.so` and `libax_engine.so` load at runtime.
 
+pub mod bpe;
+#[cfg(test)]
+mod bpe_test;
 #[cfg_attr(not(test), allow(dead_code))]
 mod codebooks;
 #[cfg(test)]
@@ -260,7 +263,7 @@ impl Context {
         )
     }
 
-    /// Resolves a base or interior CMM span to its physical address.
+    /// Resolves a CMM span to its physical address.
     fn resolve_span(&self, vir_ptr: u64, size: usize) -> Result<u64, Error> {
         let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(b) = allocs.get(&vir_ptr) {

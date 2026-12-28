@@ -1,6 +1,9 @@
 //! Pure-Rust OpenAI-compatible HTTP server backed by AX8860P Qwen4-35B.
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
+use tessera_gpukit::ax8860::bpe::{Vocab, drain_utf8};
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
 const TOKEN_EMBD_OFFSET: u64 = 39_891_066_880;
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 const TOKEN_EMBD_ROW_BYTES: u64 = 4096;
@@ -16,193 +19,6 @@ const ROPE_HALF_BYTES: usize = ROPE_POSITIONS * ROPE_ROW_F32_BYTES;
 const BOS_TOKEN_ID: u32 = 248_044;
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 const EOS_TOKEN_ID: u32 = 248_046;
-
-#[cfg(all(feature = "ax8860", target_os = "linux"))]
-struct GgufReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-#[cfg(all(feature = "ax8860", target_os = "linux"))]
-impl<'a> GgufReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(n)?;
-        if end > self.buf.len() {
-            return None;
-        }
-        let s = &self.buf[self.pos..end];
-        self.pos = end;
-        Some(s)
-    }
-
-    fn u32_le(&mut self) -> Option<u32> {
-        let b: [u8; 4] = self.take(4)?.try_into().ok()?;
-        Some(u32::from_le_bytes(b))
-    }
-
-    fn u64_le(&mut self) -> Option<u64> {
-        let b: [u8; 8] = self.take(8)?.try_into().ok()?;
-        Some(u64::from_le_bytes(b))
-    }
-
-    fn string(&mut self) -> Option<String> {
-        let len = self.u64_le()? as usize;
-        let bytes = self.take(len)?;
-        Some(String::from_utf8_lossy(bytes).into_owned())
-    }
-
-    fn skip_scalar(&mut self, ty: u32) -> Option<()> {
-        let n = match ty {
-            0 | 1 | 7 => 1,
-            2 | 3 => 2,
-            4..=6 => 4,
-            10..=12 => 8,
-            8 => self.u64_le()? as usize,
-            _ => return None,
-        };
-        self.take(n)?;
-        Some(())
-    }
-
-    fn skip_value(&mut self, ty: u32) -> Option<()> {
-        if ty == 9 {
-            let elem_ty = self.u32_le()?;
-            let count = self.u64_le()? as usize;
-            for _ in 0..count {
-                self.skip_value(elem_ty)?;
-            }
-            Some(())
-        } else {
-            self.skip_scalar(ty)
-        }
-    }
-}
-
-#[cfg(all(feature = "ax8860", target_os = "linux"))]
-struct Vocab {
-    tokens: Vec<String>,
-    to_id: std::collections::HashMap<String, u32>,
-    max_len: usize,
-}
-
-#[cfg(all(feature = "ax8860", target_os = "linux"))]
-impl Vocab {
-    fn from_gguf(path: &std::path::Path) -> Result<Self, Box<dyn std::error::Error>> {
-        use std::collections::HashMap;
-        use std::fs::File;
-        use std::io::Read;
-
-        let mut file = File::open(path)?;
-        let cap = 16usize * 1024 * 1024;
-        let mut buf = vec![0u8; cap];
-        let mut read = 0usize;
-        while read < cap {
-            let n = file.read(&mut buf[read..])?;
-            if n == 0 {
-                break;
-            }
-            read += n;
-        }
-        buf.truncate(read);
-
-        let mut r = GgufReader::new(&buf);
-        let magic = r.take(4).ok_or("truncated GGUF magic")?;
-        if magic != b"GGUF" {
-            return Err("invalid GGUF magic".into());
-        }
-        let _version = r.u32_le().ok_or("truncated GGUF version")?;
-        let _n_tensors = r.u64_le().ok_or("truncated GGUF tensor count")?;
-        let n_kv = r.u64_le().ok_or("truncated GGUF kv count")?;
-
-        let mut tokens = Vec::new();
-        for _ in 0..n_kv {
-            let key = r.string().ok_or("truncated GGUF key")?;
-            let ty = r.u32_le().ok_or("truncated GGUF type")?;
-            if key == "tokenizer.ggml.tokens" && ty == 9 {
-                let elem_ty = r.u32_le().ok_or("truncated tokens elem_ty")?;
-                let count = r.u64_le().ok_or("truncated tokens count")? as usize;
-                if elem_ty == 8 {
-                    tokens.reserve(count);
-                    for _ in 0..count {
-                        tokens.push(r.string().ok_or("truncated token string")?);
-                    }
-                    break;
-                }
-            }
-            r.skip_value(ty).ok_or("failed skipping GGUF value")?;
-        }
-        let mut to_id = HashMap::with_capacity(tokens.len());
-        let mut max_len = 1usize;
-        for (i, t) in tokens.iter().enumerate() {
-            to_id.entry(t.clone()).or_insert(i as u32);
-            if t.len() <= 64 {
-                max_len = max_len.max(t.len());
-            }
-        }
-        Ok(Self {
-            tokens,
-            to_id,
-            max_len,
-        })
-    }
-
-    fn encode(&self, text: &str) -> Vec<u32> {
-        if self.tokens.is_empty() {
-            return vec![BOS_TOKEN_ID];
-        }
-        let norm = text.replace(' ', "\u{0120}").replace('\n', "\u{010a}");
-        let mut out = Vec::new();
-        let mut pos = 0usize;
-        let bytes = norm.as_bytes();
-        while pos < bytes.len() {
-            let max_end = (pos + self.max_len).min(bytes.len());
-            let mut matched = None;
-            let mut end = max_end;
-            while end > pos {
-                if norm.is_char_boundary(end)
-                    && let Some(&id) = self.to_id.get(&norm[pos..end])
-                {
-                    matched = Some((id, end));
-                    break;
-                }
-                end -= 1;
-            }
-            if let Some((id, next)) = matched {
-                out.push(id);
-                pos = next;
-            } else {
-                let mut next = pos + 1;
-                while next < bytes.len() && !norm.is_char_boundary(next) {
-                    next += 1;
-                }
-                pos = next;
-            }
-        }
-        if out.is_empty() {
-            out.push(BOS_TOKEN_ID);
-        }
-        out
-    }
-
-    fn decode_one(&self, id: u32) -> String {
-        let Some(tok) = self.tokens.get(id as usize) else {
-            return String::new();
-        };
-        tok.replace('\u{0120}', " ").replace('\u{010a}', "\n")
-    }
-
-    fn decode(&self, ids: &[u32]) -> String {
-        let mut out = String::new();
-        for &id in ids {
-            out.push_str(&self.decode_one(id));
-        }
-        out
-    }
-}
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 struct BankEntry {
@@ -1467,14 +1283,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let vocab = if let Some(ref p) = gguf_path {
         Vocab::from_gguf(p)?
     } else {
-        Vocab {
-            tokens: Vec::new(),
-            to_id: HashMap::new(),
-            max_len: 1,
-        }
+        Vocab::empty()
     };
     let has_gguf = gguf_path.is_some();
-    let vocab_size = vocab.tokens.len();
+    let vocab_size = vocab.len();
     let ple = PleConfig::from_json(&kdir.join("qwen4exp.json"));
     let has_ple = ple.is_some();
 
@@ -2012,6 +1824,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let t_decode_wall = Instant::now();
                 let mut total_ms = 0.0f64;
                 let mut ids = Vec::with_capacity(max_tokens);
+                let mut stream_buf = Vec::new();
                 let mut hit_eos = false;
                 let mut round_idx = 0usize;
                 while ids.len() < max_tokens && !hit_eos {
@@ -2086,25 +1899,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         ids.push(next_u);
                         if stream_mode {
                             let piece = if vocab_size > 0 {
-                                vocab.decode(&[next_u])
+                                vocab.decode_bytes(next_u, &mut stream_buf);
+                                drain_utf8(&mut stream_buf)
                             } else {
                                 format!(" {next_u}")
                             };
-                            let chunk = serde_json::json!({
-                                "id": "chatcmpl-ax8860",
-                                "object": "chat.completion.chunk",
-                                "model": "qwen4-35b-a3b-nvfp4",
-                                "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": null}]
-                            })
-                            .to_string();
-                            if stream
-                                .write_all(format!("data: {chunk}\n\n").as_bytes())
-                                .is_err()
-                            {
-                                hit_eos = true;
-                                break;
+                            if !piece.is_empty() {
+                                let chunk = serde_json::json!({
+                                    "id": "chatcmpl-ax8860",
+                                    "object": "chat.completion.chunk",
+                                    "model": "qwen4-35b-a3b-nvfp4",
+                                    "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": null}]
+                                })
+                                .to_string();
+                                if stream
+                                    .write_all(format!("data: {chunk}\n\n").as_bytes())
+                                    .is_err()
+                                {
+                                    hit_eos = true;
+                                    break;
+                                }
+                                let _ = stream.flush();
                             }
-                            let _ = stream.flush();
                         }
                         cur_tok = next_u;
                     }
@@ -2125,6 +1941,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 last_round_ms = round_ms;
                 last_tps = tps;
                 if stream_mode {
+                    if !stream_buf.is_empty() {
+                        let tail = String::from_utf8_lossy(&stream_buf).into_owned();
+                        let chunk = serde_json::json!({
+                            "id": "chatcmpl-ax8860",
+                            "object": "chat.completion.chunk",
+                            "model": "qwen4-35b-a3b-nvfp4",
+                            "choices": [{"index": 0, "delta": {"content": tail}, "finish_reason": null}]
+                        })
+                        .to_string();
+                        let _ = stream.write_all(format!("data: {chunk}\n\n").as_bytes());
+                    }
                     let done_chunk = serde_json::json!({
                         "id": "chatcmpl-ax8860",
                         "object": "chat.completion.chunk",

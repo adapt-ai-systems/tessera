@@ -713,7 +713,7 @@ impl Engine {
                         for off in 0..4usize {
                             let base = off * 64;
                             if base + 64 <= take {
-                                let row = (blk + off) % ROPE_POSITIONS;
+                                let row = ((blk + off) * 4) % ROPE_POSITIONS;
                                 let r_off = if is_sin { ROPE_HALF_BYTES } else { 0 }
                                     + row * ROPE_ROW_F32_BYTES;
                                 dst[base..base + 64].copy_from_slice(&f32_row_to_bf16_bytes(
@@ -780,19 +780,43 @@ impl Engine {
     fn read_draft_tokens(&self, mask_id: u32) -> [u32; 7] {
         use tessera_gpukit::device::Device;
         let mut out = [mask_id; 7];
-        let Some(&ptr) = self.dfl_out.get(4) else {
+        let Some(&id_ptr) = self.dfl_out.get(4) else {
             return out;
         };
         let sz = 7 * 16 * 4;
-        let _ = self.ctx.invalidate_cache(ptr, sz);
-        if let Some(m) = self.ctx.mapped(ptr, sz) {
-            let s = unsafe { std::slice::from_raw_parts(m.as_ptr(), sz) };
-            let ints = s.as_chunks::<4>().0;
-            for k in 0..7usize {
-                let raw = i32::from_le_bytes(ints[k * 16]);
-                if (0..248_320).contains(&raw) {
-                    out[k] = raw as u32;
+        let _ = self.ctx.invalidate_cache(id_ptr, sz);
+        let Some(id_m) = self.ctx.mapped(id_ptr, sz) else {
+            return out;
+        };
+        let ids_raw = unsafe { std::slice::from_raw_parts(id_m.as_ptr(), sz) };
+        let ids = ids_raw.as_chunks::<4>().0;
+        let scores_opt = self.dfl_out.get(5).and_then(|&sp| {
+            let _ = self.ctx.invalidate_cache(sp, sz);
+            self.ctx
+                .mapped(sp, sz)
+                .map(|m| unsafe { std::slice::from_raw_parts(m.as_ptr(), sz) })
+        });
+        for k in 0..7usize {
+            let mut best_id = None;
+            let mut best_s = f32::NEG_INFINITY;
+            if let Some(s_raw) = scores_opt {
+                let scores = s_raw.as_chunks::<4>().0;
+                for j in 0..16usize {
+                    let raw = i32::from_le_bytes(ids[k * 16 + j]);
+                    let s = f32::from_le_bytes(scores[k * 16 + j]);
+                    if (0..248_320).contains(&raw) && s.is_finite() && s > best_s {
+                        best_s = s;
+                        best_id = Some(raw as u32);
+                    }
                 }
+            } else {
+                let raw = i32::from_le_bytes(ids[k * 16]);
+                if (0..248_320).contains(&raw) {
+                    best_id = Some(raw as u32);
+                }
+            }
+            if let Some(id) = best_id {
+                out[k] = id;
             }
         }
         out

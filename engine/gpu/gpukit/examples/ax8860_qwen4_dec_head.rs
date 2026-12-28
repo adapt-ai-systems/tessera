@@ -30,7 +30,8 @@ fn load_bank_map(
             .unwrap_or(&default_file)
             .to_string();
         let offset = entry
-            .get("offset")
+            .get("off")
+            .or_else(|| entry.get("offset"))
             .and_then(|v| v.as_u64())
             .ok_or_else(|| format!("missing offset for bank {name}"))?;
         let bytes = entry

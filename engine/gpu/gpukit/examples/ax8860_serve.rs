@@ -2009,7 +2009,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if prompt_ids.len() > 1 {
                     let pre = &prompt_ids[..prompt_ids.len() - 1];
                     if dflash {
-                        for chunk in pre.chunks(8) {
+                        for chunk in pre.chunks(1) {
                             history.extend_from_slice(chunk);
                             engine.prefill_batch(pos, pos + 1, chunk, &history, prev_accepted)?;
                             let q = chunk.len();

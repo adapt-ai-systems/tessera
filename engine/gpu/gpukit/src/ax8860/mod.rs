@@ -1,6 +1,10 @@
 //! AX8860P NPU backend. `libax_sys.so` and `libax_engine.so` load at runtime.
 
 #[cfg_attr(not(test), allow(dead_code))]
+mod codebooks;
+#[cfg(test)]
+mod codebooks_test;
+#[cfg_attr(not(test), allow(dead_code))]
 mod lut;
 #[cfg(test)]
 mod lut_test;

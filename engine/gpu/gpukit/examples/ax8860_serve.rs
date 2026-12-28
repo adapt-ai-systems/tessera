@@ -1110,6 +1110,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ctx_ref.upload(p, &pg)?;
             }
             ctx_ref.flush_cache(p, bytes)?;
+            if dflash {
+                eprintln!(
+                    "  [ver_in {i:02}] {name} bytes={bytes} shape={:?}",
+                    spec.shape
+                );
+            }
             match name {
                 "res_in" => slots.res_in = Some((p, bytes)),
                 "ple_embd" => slots.ple_embd = Some((p, bytes)),

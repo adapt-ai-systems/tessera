@@ -413,6 +413,7 @@ struct Engine {
     inj_model: Option<tessera_gpukit::ax8860::Kernel>,
     inj_in: Vec<u64>,
     inj_out: Vec<u64>,
+    ver_probe: Vec<(String, u64, usize)>,
     _pool: CmmPool<'static>,
 }
 
@@ -666,6 +667,18 @@ impl Engine {
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
 
+        if self.diag && pos == 0 && self.dflash {
+            for (name, ptr, sz) in &self.ver_probe {
+                let _ = self.ctx.invalidate_cache(*ptr, *sz);
+                if let Some(m) = self.ctx.mapped(*ptr, *sz) {
+                    let s = unsafe { std::slice::from_raw_parts(m.as_ptr(), *sz) };
+                    let nz_bytes = s.iter().filter(|&&b| b != 0).count();
+                    if nz_bytes > 0 {
+                        eprintln!("  [probe pos=0] {name} bytes={sz} nz_bytes={nz_bytes}");
+                    }
+                }
+            }
+        }
         if self.diag && pos <= 6 {
             let mut in_stat = (0.0f32, 0.0f32, 0usize, 0usize);
             if let Some((in0, sz)) = self.slots.res_in {
@@ -1101,6 +1114,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(loop_blob);
     let loop_names = manifest_names(&manifest, loop_key);
     let mut loop_in = Vec::with_capacity(loop_model.inputs().len());
+    let mut ver_probe: Vec<(String, u64, usize)> = Vec::new();
     for (i, spec) in loop_model.inputs().iter().enumerate() {
         let bytes = spec.bytes.max(64) as usize;
         let name = loop_names.get(i).map(String::as_str).unwrap_or("");
@@ -1151,6 +1165,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "  [ver_in {i:02}] {name} bytes={bytes} shape={:?}",
                     spec.shape
                 );
+                if bytes <= 128 * 1024 * 1024 {
+                    ver_probe.push((name.to_string(), p, bytes));
+                }
             }
             match name {
                 "res_in" => slots.res_in = Some((p, bytes)),
@@ -1458,6 +1475,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         inj_model,
         inj_in,
         inj_out,
+        ver_probe,
         _pool: pool,
     };
 

@@ -1,4 +1,4 @@
-//! Decodes a real Inkling-2 EXLR8 K2 expert and measures AX8860P LUT SQNR.
+//! EXLR8 K2 to AX8860P LUT transcoder and SQNR probe.
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 const NF4_LEVELS: [f32; 16] = [

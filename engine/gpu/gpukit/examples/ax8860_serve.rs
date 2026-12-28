@@ -579,6 +579,7 @@ impl Engine {
         kv_len: i32,
         toks: &[u32],
         history: &[u32],
+        prev_accepted: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
         use tessera_gpukit::device::Device;
         self.write_token_embds(toks)?;
@@ -616,7 +617,7 @@ impl Engine {
         }
         if let Some((ptr, sz)) = self.slots.gdn_accept {
             let mut bytes = [0u8; 32];
-            for k in 0..(q as usize).min(8) {
+            for k in 0..prev_accepted.min(8) {
                 bytes[k * 4..k * 4 + 4].copy_from_slice(&1.0f32.to_le_bytes());
             }
             let take = bytes.len().min(sz);
@@ -687,12 +688,13 @@ impl Engine {
         kv_len: i32,
         toks: &[u32],
         history: &[u32],
+        prev_accepted: usize,
     ) -> Result<(f64, Vec<i32>), Box<dyn std::error::Error>> {
         use std::time::Instant;
         use tessera_gpukit::device::Device;
 
         let tok_id = *toks.first().unwrap_or(&0);
-        self.write_step_state(pos, kv_len, toks, history)?;
+        self.write_step_state(pos, kv_len, toks, history, prev_accepted)?;
         let t0 = Instant::now();
         self.ctx
             .run_sync(&self.loop_model, &self.loop_in, &self.loop_out)?;
@@ -856,7 +858,8 @@ impl Engine {
         tok_id: u32,
         history: &[u32],
     ) -> Result<(f64, i32), Box<dyn std::error::Error>> {
-        let (ms, v) = self.step_batch(pos, kv_len, &[tok_id], history)?;
+        let prev = if pos > 0 { 1 } else { 0 };
+        let (ms, v) = self.step_batch(pos, kv_len, &[tok_id], history, prev)?;
         Ok((ms, v[0]))
     }
 }
@@ -1637,6 +1640,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 const MASK_TOKEN_ID: u32 = 248_077;
                 let mut hit_eos = false;
                 let mut round_idx = 0usize;
+                let mut prev_accepted = if pos > 0 { 1usize } else { 0usize };
                 while ids.len() < max_tokens && !hit_eos {
                     let (ms, accepted_toks) = if dflash {
                         let mut draft = [MASK_TOKEN_ID; 8];
@@ -1644,7 +1648,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         for &dt in &draft {
                             history.push(dt);
                         }
-                        let (ms, verify_ids) = engine.step_batch(pos, pos + 1, &draft, &history)?;
+                        let (ms, verify_ids) =
+                            engine.step_batch(pos, pos + 1, &draft, &history, prev_accepted)?;
                         history.truncate(history.len().saturating_sub(8));
                         let mut accepted = Vec::with_capacity(8);
                         let first = verify_ids[0].max(0) as u32;
@@ -1657,6 +1662,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         let n_acc = accepted.len();
+                        prev_accepted = n_acc;
                         engine.commit_verify_state(n_acc);
                         eprintln!(
                             "  [dflash] round={round_idx} pos={pos} accepted={n_acc}/8 ms={ms:.2}"

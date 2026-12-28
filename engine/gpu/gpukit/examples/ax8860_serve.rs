@@ -563,7 +563,7 @@ impl Engine {
         if let Some((ptr, sz)) = self.slots.gdn_accept {
             let mut bytes = [0u8; 32];
             for k in 0..(q as usize).min(8) {
-                bytes[k * 4..k * 4 + 4].copy_from_slice(&1i32.to_le_bytes());
+                bytes[k * 4..k * 4 + 4].copy_from_slice(&1.0f32.to_le_bytes());
             }
             let take = bytes.len().min(sz);
             self.ctx.upload(ptr, &bytes[..take])?;

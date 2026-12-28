@@ -432,7 +432,7 @@ impl Engine {
         Ok(())
     }
 
-    fn write_token_embd(&self, tok_id: u32) -> Result<(), Box<dyn std::error::Error>> {
+    fn write_token_embds(&self, toks: &[u32]) -> Result<(), Box<dyn std::error::Error>> {
         use std::fs::File;
         use std::io::{Read, Seek, SeekFrom};
         use tessera_gpukit::device::Device;
@@ -443,30 +443,35 @@ impl Engine {
         let Some((ptr, sz)) = self.slots.res_in else {
             return Ok(());
         };
-        let clamped = u64::from(tok_id).min(TOKEN_EMBD_VOCAB - 1);
+        let row_bytes = 4 * 2048 * 4;
+        let max_rows = (sz / row_bytes).max(1);
+        let n_rows = toks.len().min(max_rows);
         let mut file = File::open(path)?;
-        file.seek(SeekFrom::Start(
-            TOKEN_EMBD_OFFSET + clamped * TOKEN_EMBD_ROW_BYTES,
-        ))?;
+        let mut buf = vec![0u8; n_rows * row_bytes];
         let mut bf16_row = [0u8; TOKEN_EMBD_ROW_BYTES as usize];
-        file.read_exact(&mut bf16_row)?;
-
-        let mut hc_row = vec![0u8; 4 * 2048 * 4];
-        for (i, pair) in bf16_row.as_chunks::<2>().0.iter().enumerate() {
-            let f_bits = (u16::from_le_bytes(*pair) as u32) << 16;
-            let fb = f_bits.to_le_bytes();
-            for branch in 0..4usize {
-                let off = (branch * 2048 + i) * 4;
-                hc_row[off..off + 4].copy_from_slice(&fb);
+        for (r, &tok_id) in toks.iter().take(n_rows).enumerate() {
+            let clamped = u64::from(tok_id).min(TOKEN_EMBD_VOCAB - 1);
+            file.seek(SeekFrom::Start(
+                TOKEN_EMBD_OFFSET + clamped * TOKEN_EMBD_ROW_BYTES,
+            ))?;
+            file.read_exact(&mut bf16_row)?;
+            let row_base = r * row_bytes;
+            for (i, pair) in bf16_row.as_chunks::<2>().0.iter().enumerate() {
+                let f_bits = (u16::from_le_bytes(*pair) as u32) << 16;
+                let fb = f_bits.to_le_bytes();
+                for branch in 0..4usize {
+                    let off = row_base + (branch * 2048 + i) * 4;
+                    buf[off..off + 4].copy_from_slice(&fb);
+                }
             }
         }
-        let take = hc_row.len().min(sz);
-        self.ctx.upload(ptr, &hc_row[..take])?;
+        let take = buf.len().min(sz);
+        self.ctx.upload(ptr, &buf[..take])?;
         self.ctx.flush_cache(ptr, sz)?;
         Ok(())
     }
 
-    fn write_ple_embd(&self, history: &[u32]) -> Result<(), Box<dyn std::error::Error>> {
+    fn write_ple_embds(&self, history: &[u32], q: usize) -> Result<(), Box<dyn std::error::Error>> {
         use std::fs::File;
         use std::io::{Read, Seek, SeekFrom};
         use tessera_gpukit::device::Device;
@@ -476,19 +481,24 @@ impl Engine {
         else {
             return Ok(());
         };
-        let row_ids = ple.row_ids(history);
         let mut file = File::open(path)?;
-        let mut out = Vec::with_capacity(row_ids.len() * ple.row_elems * 2);
+        let row_out_elems = ple.offsets.len() * ple.row_elems;
+        let mut out = Vec::with_capacity(q * row_out_elems * 2);
         let mut row_buf = [0u8; PLE_ROW_BYTES as usize];
-        for rid in row_ids {
-            file.seek(SeekFrom::Start(PLE_OFFSET + rid * PLE_ROW_BYTES))?;
-            file.read_exact(&mut row_buf)?;
-            for block in 0..4usize {
-                let base = block * 34;
-                let scale = f16_to_f32(u16::from_le_bytes([row_buf[base], row_buf[base + 1]]));
-                for &qb in &row_buf[base + 2..base + 34] {
-                    let v = (qb as i8) as f32 * scale;
-                    out.extend_from_slice(&f32_to_bf16_le(v));
+        let base_len = history.len().saturating_sub(q);
+        for slot in 0..q {
+            let end = (base_len + slot + 1).min(history.len());
+            let row_ids = ple.row_ids(&history[..end]);
+            for rid in row_ids {
+                file.seek(SeekFrom::Start(PLE_OFFSET + rid * PLE_ROW_BYTES))?;
+                file.read_exact(&mut row_buf)?;
+                for block in 0..4usize {
+                    let base = block * 34;
+                    let scale = f16_to_f32(u16::from_le_bytes([row_buf[base], row_buf[base + 1]]));
+                    for &qb in &row_buf[base + 2..base + 34] {
+                        let v = (qb as i8) as f32 * scale;
+                        out.extend_from_slice(&f32_to_bf16_le(v));
+                    }
                 }
             }
         }
@@ -502,15 +512,13 @@ impl Engine {
         &self,
         pos: i32,
         kv_len: i32,
-        tok_id: u32,
+        toks: &[u32],
         history: &[u32],
     ) -> Result<(), Box<dyn std::error::Error>> {
         use tessera_gpukit::device::Device;
-        self.write_token_embd(tok_id)?;
-        if !self.dflash {
-            self.write_ple_embd(history)?;
-        }
+        self.write_token_embds(toks)?;
         let q: i32 = if self.dflash { 8 } else { 1 };
+        self.write_ple_embds(history, q as usize)?;
         if pos < 0 || kv_len < 1 {
             return Err(format!("invalid state: pos={pos} kv_len={kv_len} q={q}").into());
         }
@@ -583,17 +591,18 @@ impl Engine {
         Ok(())
     }
 
-    fn step(
+    fn step_batch(
         &self,
         pos: i32,
         kv_len: i32,
-        tok_id: u32,
+        toks: &[u32],
         history: &[u32],
-    ) -> Result<(f64, i32), Box<dyn std::error::Error>> {
+    ) -> Result<(f64, Vec<i32>), Box<dyn std::error::Error>> {
         use std::time::Instant;
         use tessera_gpukit::device::Device;
 
-        self.write_step_state(pos, kv_len, tok_id, history)?;
+        let tok_id = *toks.first().unwrap_or(&0);
+        self.write_step_state(pos, kv_len, toks, history)?;
         let t0 = Instant::now();
         self.ctx
             .run_sync(&self.loop_model, &self.loop_in, &self.loop_out)?;
@@ -650,37 +659,64 @@ impl Engine {
             );
         }
 
-        let mut argmax = 0i32;
+        let mut argmaxes = Vec::new();
         if let Some(&out0) = self.head_out.first() {
             let sz = self.head_model.outputs()[0].bytes.max(64) as usize;
-            if sz >= 4 {
-                self.ctx.invalidate_cache(out0, sz.min(993_280))?;
-                let mut raw = vec![0u8; sz.min(993_280)];
+            let row_bytes = 248_320 * 4;
+            if self.dflash && sz < row_bytes {
+                self.ctx.invalidate_cache(out0, sz)?;
+                let mut raw = vec![0u8; sz];
                 self.ctx.download(out0, &mut raw)?;
-                if self.dflash {
-                    if let Some(c) = raw.as_chunks::<4>().0.first() {
-                        argmax = i32::from_le_bytes(*c);
-                    }
+                for c in raw.as_chunks::<4>().0.iter().take(8) {
+                    argmaxes.push(i32::from_le_bytes(*c));
+                }
+            } else if sz >= row_bytes {
+                let n_rows = if self.dflash {
+                    (sz / row_bytes).clamp(1, 8)
                 } else {
+                    1
+                };
+                let read_sz = n_rows * row_bytes;
+                self.ctx.invalidate_cache(out0, read_sz)?;
+                let mut raw = vec![0u8; read_sz];
+                self.ctx.download(out0, &mut raw)?;
+                for r in 0..n_rows {
+                    let row = &raw[r * row_bytes..(r + 1) * row_bytes];
                     let mut best_v = f32::NEG_INFINITY;
-                    for (idx, c) in raw.as_chunks::<4>().0.iter().enumerate() {
+                    let mut best_i = 0i32;
+                    for (idx, c) in row.as_chunks::<4>().0.iter().enumerate() {
                         let v = f32::from_le_bytes(*c);
                         if v.is_finite() && v > best_v {
                             best_v = v;
-                            argmax = idx as i32;
+                            best_i = idx as i32;
                         }
                     }
-                    if pos <= 6 {
-                        let st = f32_stats(&raw);
+                    argmaxes.push(best_i);
+                    if !self.dflash && r == 0 && pos <= 6 {
+                        let st = f32_stats(row);
                         eprintln!(
-                            "  [diag] pos={pos} logits=(min={:.4},max={:.4},nan={},nz={}) argmax={argmax} best={best_v:.5}",
+                            "  [diag] pos={pos} logits=(min={:.4},max={:.4},nan={},nz={}) argmax={best_i} best={best_v:.5}",
                             st.0, st.1, st.2, st.3
                         );
                     }
                 }
             }
         }
-        Ok((elapsed_ms, argmax))
+        if argmaxes.is_empty() {
+            argmaxes.push(0);
+        }
+        Ok((elapsed_ms, argmaxes))
+    }
+
+    fn step(
+        &self,
+        pos: i32,
+        kv_len: i32,
+        tok_id: u32,
+        history: &[u32],
+    ) -> Result<(f64, i32), Box<dyn std::error::Error>> {
+        let (ms, v) = self.step_batch(pos, kv_len, &[tok_id], history)?;
+        Ok((ms, v[0]))
     }
 }
 
@@ -889,9 +925,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dflash = false;
     let mut state_active_zero = false;
     let mut dfl_axmodel =
-        PathBuf::from("/mnt/models/deploy_1223/35b/1m/heads/dfl_step_fused_2stage.axmodel");
-    let mut ver_head_axmodel =
-        PathBuf::from("/mnt/models/deploy_1223/35b/1m/heads/ver_head_2stage.axmodel");
+        PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dfl_step_fused_mxfp8.axmodel");
+    let mut dflash_pack =
+        PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dflash_pack.json");
+    let mut ver_head_axmodel: Option<PathBuf> = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -905,9 +942,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--dfl-axmodel" => {
                 dfl_axmodel = PathBuf::from(args.next().ok_or("missing value for --dfl-axmodel")?)
             }
+            "--dflash-pack" => {
+                dflash_pack = PathBuf::from(args.next().ok_or("missing value for --dflash-pack")?)
+            }
             "--ver-head-axmodel" => {
-                ver_head_axmodel =
-                    PathBuf::from(args.next().ok_or("missing value for --ver-head-axmodel")?)
+                ver_head_axmodel = Some(PathBuf::from(
+                    args.next().ok_or("missing value for --ver-head-axmodel")?,
+                ))
             }
             other => return Err(format!("unexpected argument: {other}").into()),
         }
@@ -1052,7 +1093,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let loop_out = vec![loop_out0];
 
     let head_path: PathBuf = if dflash {
-        ver_head_axmodel
+        ver_head_axmodel.unwrap_or_else(|| kdir.join("verify8_head.axmodel"))
     } else {
         kdir.join("dec_head.axmodel")
     };
@@ -1127,11 +1168,73 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dfl_in = Vec::new();
     let mut dfl_out = Vec::new();
     if dflash {
+        let pack_dir = dflash_pack.parent().unwrap_or(kdir.as_path());
+        let pack_entries: Vec<BankEntry> = if dflash_pack.exists() {
+            let val: serde_json::Value = serde_json::from_slice(&fs::read(&dflash_pack)?)?;
+            let def_file = val
+                .get("file")
+                .and_then(|v| v.as_str())
+                .unwrap_or("dflash2-banks-mxfp8.bin");
+            let mut out = Vec::new();
+            if let Some(obj) = val
+                .get("banks")
+                .or_else(|| val.get("tensors"))
+                .and_then(|v| v.as_object())
+            {
+                for e in obj.values() {
+                    let file = e
+                        .get("file")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(def_file)
+                        .to_string();
+                    let offset = e
+                        .get("off")
+                        .or_else(|| e.get("offset"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let bytes = e
+                        .get("bytes")
+                        .or_else(|| e.get("nbytes"))
+                        .or_else(|| e.get("size"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if bytes > 0 {
+                        out.push(BankEntry {
+                            file,
+                            offset,
+                            bytes,
+                        });
+                    }
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        let mut used = vec![false; pack_entries.len()];
+        let mut bound = 0usize;
         let db = fs::read(&dfl_axmodel)?;
         let dm = ctx_ref.load_axmodel(&db)?;
         drop(db);
         for spec in dm.inputs() {
             let bytes = spec.bytes.max(64) as usize;
+            let match_idx = pack_entries
+                .iter()
+                .enumerate()
+                .find(|(idx, e)| !used[*idx] && e.bytes as usize == bytes)
+                .map(|(idx, _)| idx);
+            if let Some(idx) = match_idx {
+                let e = &pack_entries[idx];
+                let fpath = pack_dir.join(&e.file);
+                if fpath.exists() {
+                    let p = pool.alloc_cached(bytes)?;
+                    stream_bank(ctx_ref, &fpath, e.offset, bytes, p)?;
+                    used[idx] = true;
+                    bound += 1;
+                    dfl_in.push(p);
+                    continue;
+                }
+            }
             let ptr = if bytes > 256 * 1024 * 1024 {
                 pool.alloc_uncached(bytes)?
             } else {
@@ -1142,6 +1245,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             dfl_in.push(ptr);
         }
+        eprintln!(
+            "  [init] dflash_pack={} bound={bound}/{} inputs={}",
+            dflash_pack.display(),
+            pack_entries.len(),
+            dm.inputs().len()
+        );
         for spec in dm.outputs() {
             let bytes = spec.bytes.max(64) as usize;
             let ptr = pool.alloc_cached(bytes)?;
@@ -1256,38 +1365,74 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
                 let mut total_ms = 0.0f64;
                 let mut ids = Vec::with_capacity(max_tokens);
-                for _ in 0..max_tokens {
-                    history.push(cur_tok);
-                    let (ms, next_id) = engine.step(pos, pos + 1, cur_tok, &history)?;
+                const MASK_TOKEN_ID: u32 = 248_077;
+                let mut hit_eos = false;
+                while ids.len() < max_tokens && !hit_eos {
+                    let (ms, accepted_toks) = if dflash {
+                        let mut draft = [MASK_TOKEN_ID; 8];
+                        draft[0] = cur_tok;
+                        for &dt in &draft {
+                            history.push(dt);
+                        }
+                        let (ms, verify_ids) = engine.step_batch(pos, pos + 1, &draft, &history)?;
+                        history.truncate(history.len().saturating_sub(8));
+                        let mut accepted = Vec::with_capacity(8);
+                        let first = verify_ids[0].max(0) as u32;
+                        accepted.push(first);
+                        for k in 1..verify_ids.len().min(8) {
+                            if draft[k] == verify_ids[k - 1].max(0) as u32 {
+                                accepted.push(verify_ids[k].max(0) as u32);
+                            } else {
+                                break;
+                            }
+                        }
+                        (ms, accepted)
+                    } else {
+                        history.push(cur_tok);
+                        let (ms, next_id) = engine.step(pos, pos + 1, cur_tok, &history)?;
+                        (ms, vec![next_id.max(0) as u32])
+                    };
                     total_ms += ms;
-                    let next_u = next_id.max(0) as u32;
-                    ids.push(next_u);
-                    if stream_mode {
-                        let piece = if vocab_size > 0 {
-                            vocab.decode(&[next_u])
-                        } else {
-                            format!(" {next_u}")
-                        };
-                        let chunk = serde_json::json!({
-                            "id": "chatcmpl-ax8860",
-                            "object": "chat.completion.chunk",
-                            "model": "qwen4-35b-a3b-nvfp4",
-                            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": null}]
-                        })
-                        .to_string();
-                        if stream
-                            .write_all(format!("data: {chunk}\n\n").as_bytes())
-                            .is_err()
-                        {
+                    let n_acc = accepted_toks.len();
+                    for (idx, next_u) in accepted_toks.into_iter().enumerate() {
+                        if ids.len() >= max_tokens {
                             break;
                         }
-                        let _ = stream.flush();
+                        if dflash && idx == 0 {
+                            history.push(cur_tok);
+                        } else if dflash {
+                            history.push(next_u);
+                        }
+                        ids.push(next_u);
+                        if stream_mode {
+                            let piece = if vocab_size > 0 {
+                                vocab.decode(&[next_u])
+                            } else {
+                                format!(" {next_u}")
+                            };
+                            let chunk = serde_json::json!({
+                                "id": "chatcmpl-ax8860",
+                                "object": "chat.completion.chunk",
+                                "model": "qwen4-35b-a3b-nvfp4",
+                                "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": null}]
+                            })
+                            .to_string();
+                            if stream
+                                .write_all(format!("data: {chunk}\n\n").as_bytes())
+                                .is_err()
+                            {
+                                hit_eos = true;
+                                break;
+                            }
+                            let _ = stream.flush();
+                        }
+                        cur_tok = next_u;
+                        if next_u == EOS_TOKEN_ID {
+                            hit_eos = true;
+                            break;
+                        }
                     }
-                    cur_tok = next_u;
-                    pos += step_inc;
-                    if next_u == EOS_TOKEN_ID {
-                        break;
-                    }
+                    pos += if dflash { n_acc as i32 } else { step_inc };
                 }
                 let n_gen = ids.len().max(1);
                 let round_ms = total_ms / (n_gen as f64);

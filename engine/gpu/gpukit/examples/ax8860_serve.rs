@@ -719,6 +719,23 @@ impl Engine {
             .run_sync(&self.head_model, &self.head_in, &self.head_out)?;
         if let Some(ref dfl) = self.dfl_model {
             self.ctx.run_sync(dfl, &self.dfl_in, &self.dfl_out)?;
+            if self.diag && pos <= 6 {
+                for (i, (&ptr, sp)) in self.dfl_out.iter().zip(dfl.outputs()).enumerate() {
+                    let take = (sp.bytes as usize).clamp(4, 64);
+                    let _ = self.ctx.invalidate_cache(ptr, take);
+                    if let Some(m) = self.ctx.mapped(ptr, take) {
+                        let s = unsafe { std::slice::from_raw_parts(m.as_ptr(), take) };
+                        let vals: Vec<i32> = s
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .take(8)
+                            .map(|c| i32::from_le_bytes(*c))
+                            .collect();
+                        eprintln!("  [dfl_out {i:02}] i32={vals:?}");
+                    }
+                }
+            }
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
 
@@ -1457,11 +1474,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
-        for spec in dm.outputs() {
-            let bytes = spec.bytes.max(64) as usize;
+        for (i, sp) in dm.outputs().iter().enumerate() {
+            let bytes = sp.bytes.max(64) as usize;
             let ptr = pool.alloc_cached(bytes)?;
             ctx_ref.zero(ptr, bytes)?;
             ctx_ref.flush_cache(ptr, bytes)?;
+            eprintln!("  [dfl_out {i:02}] bytes={} shape={:?}", sp.bytes, sp.shape);
             dfl_out.push(ptr);
         }
         dfl_model = Some(dm);
@@ -1664,6 +1682,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let n_acc = accepted.len();
                         prev_accepted = n_acc;
                         engine.commit_verify_state(n_acc);
+                        if round_idx <= 3 {
+                            eprintln!(
+                                "  [dflash] round={round_idx} draft={draft:?} ver={verify_ids:?}"
+                            );
+                        }
                         eprintln!(
                             "  [dflash] round={round_idx} pos={pos} accepted={n_acc}/8 ms={ms:.2}"
                         );

@@ -682,6 +682,27 @@ impl Engine {
         Ok(())
     }
 
+    fn read_draft_tokens(&self, mask_id: u32) -> [u32; 7] {
+        use tessera_gpukit::device::Device;
+        let mut out = [mask_id; 7];
+        let Some(&ptr) = self.dfl_out.get(4) else {
+            return out;
+        };
+        let sz = 7 * 16 * 4;
+        let _ = self.ctx.invalidate_cache(ptr, sz);
+        if let Some(m) = self.ctx.mapped(ptr, sz) {
+            let s = unsafe { std::slice::from_raw_parts(m.as_ptr(), sz) };
+            let ints = s.as_chunks::<4>().0;
+            for k in 0..7usize {
+                let raw = i32::from_le_bytes(ints[k * 16]);
+                if (0..248_320).contains(&raw) {
+                    out[k] = raw as u32;
+                }
+            }
+        }
+        out
+    }
+
     fn step_batch(
         &self,
         pos: i32,
@@ -1788,10 +1809,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut hit_eos = false;
                 let mut round_idx = 0usize;
                 let mut prev_accepted = if pos > 0 { 1usize } else { 0usize };
+                let mut next_draft = if dflash {
+                    engine.read_draft_tokens(MASK_TOKEN_ID)
+                } else {
+                    [MASK_TOKEN_ID; 7]
+                };
                 while ids.len() < max_tokens && !hit_eos {
                     let (ms, accepted_toks) = if dflash {
                         let mut draft = [MASK_TOKEN_ID; 8];
                         draft[0] = cur_tok;
+                        draft[1..8].copy_from_slice(&next_draft);
                         for &dt in &draft {
                             history.push(dt);
                         }
@@ -1811,6 +1838,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let n_acc = accepted.len();
                         prev_accepted = n_acc;
                         engine.commit_verify_state(n_acc);
+                        next_draft = engine.read_draft_tokens(MASK_TOKEN_ID);
                         if round_idx <= 3 {
                             eprintln!(
                                 "  [dflash] round={round_idx} draft={draft:?} ver={verify_ids:?}"

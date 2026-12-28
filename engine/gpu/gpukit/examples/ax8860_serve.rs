@@ -170,17 +170,27 @@ impl Engine {
             self.ctx.flush_cache(ptr, sz)?;
         }
         if self.rope.len() >= 2 * ROPE_HALF_BYTES {
-            let row = (pos.max(0) as usize) % ROPE_POSITIONS;
-            let c_off = row * ROPE_ROW_F32_BYTES;
-            let s_off = ROPE_HALF_BYTES + c_off;
+            let mut cos_buf = Vec::with_capacity((q as usize) * 64);
+            let mut sin_buf = Vec::with_capacity((q as usize) * 64);
+            for off in 0..q {
+                let row = ((pos + off).max(0) as usize) % ROPE_POSITIONS;
+                let c_off = row * ROPE_ROW_F32_BYTES;
+                let s_off = ROPE_HALF_BYTES + c_off;
+                cos_buf.extend_from_slice(&f32_row_to_bf16_bytes(
+                    &self.rope[c_off..c_off + ROPE_ROW_F32_BYTES],
+                ));
+                sin_buf.extend_from_slice(&f32_row_to_bf16_bytes(
+                    &self.rope[s_off..s_off + ROPE_ROW_F32_BYTES],
+                ));
+            }
             if let Some((ptr, sz)) = self.slots.q_cos {
-                let bf16 = f32_row_to_bf16_bytes(&self.rope[c_off..c_off + ROPE_ROW_F32_BYTES]);
-                self.ctx.upload(ptr, &bf16[..sz.min(64)])?;
+                let take = cos_buf.len().min(sz);
+                self.ctx.upload(ptr, &cos_buf[..take])?;
                 self.ctx.flush_cache(ptr, sz)?;
             }
             if let Some((ptr, sz)) = self.slots.q_sin {
-                let bf16 = f32_row_to_bf16_bytes(&self.rope[s_off..s_off + ROPE_ROW_F32_BYTES]);
-                self.ctx.upload(ptr, &bf16[..sz.min(64)])?;
+                let take = sin_buf.len().min(sz);
+                self.ctx.upload(ptr, &sin_buf[..take])?;
                 self.ctx.flush_cache(ptr, sz)?;
             }
         }

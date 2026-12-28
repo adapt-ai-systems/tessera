@@ -194,6 +194,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut ver_head_axmodel: Option<PathBuf> = None;
     let mut kdir: Option<PathBuf> = None;
     let mut run_round = false;
+    let mut kv_lengths: Vec<i32> = Vec::new();
     let mut iters = 20usize;
     let mut warmup = 5usize;
 
@@ -219,6 +220,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ))
             }
             "--run-round" => run_round = true,
+            "--kv-lengths" => {
+                let raw = args.next().ok_or("missing value for --kv-lengths")?;
+                for part in raw.split(',') {
+                    kv_lengths.push(part.trim().parse()?);
+                }
+            }
             "--iters" => iters = args.next().ok_or("missing value for --iters")?.parse()?,
             "--warmup" => warmup = args.next().ok_or("missing value for --warmup")?.parse()?,
             other => return Err(format!("unexpected argument: {other}").into()),
@@ -335,7 +342,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut loop_model_opt = None;
         let mut loop_in = Vec::new();
         let mut loop_out = Vec::new();
-        if run_round {
+        let mut kv_len_slot: Option<(u64, usize)> = None;
+        if run_round || !kv_lengths.is_empty() {
             let loop_blob = fs::read(kroot.join("verify8_loop40_1m.axmodel"))?;
             let lm = ctx.load_axmodel(&loop_blob)?;
             drop(loop_blob);
@@ -374,6 +382,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         ctx.upload(p, &8i32.to_le_bytes())?;
                     } else if name == "kv_length" {
                         ctx.upload(p, &1i32.to_le_bytes())?;
+                        kv_len_slot = Some((p, bytes));
                     }
                     ctx.flush_cache(p, bytes)?;
                     p
@@ -448,30 +457,40 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             head_model.outputs().len()
         );
         if let Some(ref lm) = loop_model_opt {
-            for _ in 0..warmup {
-                ctx.run_sync(lm, &loop_in, &loop_out)?;
-                ctx.run_sync(&head_model, &head_in, &head_out)?;
-                ctx.run_sync(&dfl_model, &dfl_in, &dfl_out)?;
+            let sweep = if kv_lengths.is_empty() {
+                vec![1i32]
+            } else {
+                kv_lengths.clone()
+            };
+            for kv_len in sweep {
+                if let Some((ptr, sz)) = kv_len_slot {
+                    ctx.upload(ptr, &kv_len.to_le_bytes())?;
+                    ctx.flush_cache(ptr, sz)?;
+                }
+                for _ in 0..warmup {
+                    ctx.run_sync(lm, &loop_in, &loop_out)?;
+                    ctx.run_sync(&head_model, &head_in, &head_out)?;
+                    ctx.run_sync(&dfl_model, &dfl_in, &dfl_out)?;
+                }
+                let mut r_us = Vec::with_capacity(iters.max(1));
+                for _ in 0..iters.max(1) {
+                    let t0 = Instant::now();
+                    ctx.run_sync(lm, &loop_in, &loop_out)?;
+                    ctx.run_sync(&head_model, &head_in, &head_out)?;
+                    ctx.run_sync(&dfl_model, &dfl_in, &dfl_out)?;
+                    r_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+                r_us.sort_by(|a, b| a.total_cmp(b));
+                let r_min = r_us[0] / 1e3;
+                let r_med = r_us[r_us.len() / 2] / 1e3;
+                let r_p95 = r_us[(r_us.len() * 95) / 100] / 1e3;
+                println!(
+                    "ROUND WALL kv={kv_len:6} | min={r_min:.2}ms med={r_med:.2}ms p95={r_p95:.2}ms -> @1.95: {:.2} tok/s | @2.50: {:.2} tok/s | @3.00: {:.2} tok/s",
+                    1.95 * 1e3 / r_med,
+                    2.50 * 1e3 / r_med,
+                    3.00 * 1e3 / r_med
+                );
             }
-            let mut r_us = Vec::with_capacity(iters.max(1));
-            for _ in 0..iters.max(1) {
-                let t0 = Instant::now();
-                ctx.run_sync(lm, &loop_in, &loop_out)?;
-                ctx.run_sync(&head_model, &head_in, &head_out)?;
-                ctx.run_sync(&dfl_model, &dfl_in, &dfl_out)?;
-                r_us.push(t0.elapsed().as_secs_f64() * 1e6);
-            }
-            r_us.sort_by(|a, b| a.total_cmp(b));
-            let r_min = r_us[0] / 1e3;
-            let r_med = r_us[r_us.len() / 2] / 1e3;
-            let r_p95 = r_us[(r_us.len() * 95) / 100] / 1e3;
-            println!(
-                "ROUND WALL (loop40+head+dfl) | min={r_min:.2}ms med={r_med:.2}ms p95={r_p95:.2}ms -> @1.95: {:.2} tok/s | @2.50: {:.2} tok/s | @3.00: {:.2} tok/s | @4.00: {:.2} tok/s",
-                1.95 * 1e3 / r_med,
-                2.50 * 1e3 / r_med,
-                3.00 * 1e3 / r_med,
-                4.00 * 1e3 / r_med
-            );
         } else {
             let round_ms = 18.71 + h_med + dfl_med;
             println!(

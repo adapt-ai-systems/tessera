@@ -469,9 +469,10 @@ impl Engine {
         Ok(())
     }
 
-    fn commit_verify_state(&mut self, accepted: usize) {
+    fn commit_verify_state(&mut self, base_pos: i32, accepted: usize) {
         use tessera_gpukit::device::Device;
-        let k = accepted.clamp(1, 8) - 1;
+        let n_acc = accepted.clamp(1, 8);
+        let k = n_acc - 1;
         if let (Some((src, ssz)), Some((dst, dsz))) =
             (self.slots.gdn_conv_rows[k], self.slots.gdn_conv)
         {
@@ -502,17 +503,28 @@ impl Engine {
         if let (Some((src, ssz)), Some((dst, dsz))) =
             (self.slots.qsa_tail_rows_out, self.slots.qsa_raw_tail)
         {
-            let stride = if ssz >= 8 * dsz { dsz } else { ssz.min(dsz) };
-            let off = if ssz >= 8 * dsz { k * stride } else { 0 };
-            if off + stride <= ssz {
-                let _ = self.ctx.invalidate_cache(src + off as u64, stride);
-                if let (Some(sm), Some(dm)) =
-                    (self.ctx.mapped(src, ssz), self.ctx.mapped(dst, stride))
-                {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(sm.as_ptr().add(off), dm.as_ptr(), stride)
-                    };
-                    let _ = self.ctx.flush_cache(dst, stride);
+            let slice_bytes = 4 * 128 * 2;
+            if ssz >= 8 * 10 * slice_bytes && dsz >= 10 * 4096 * slice_bytes {
+                let _ = self.ctx.invalidate_cache(src, 8 * 10 * slice_bytes);
+                if let (Some(sm), Some(dm)) = (
+                    self.ctx.mapped(src, 8 * 10 * slice_bytes),
+                    self.ctx.mapped(dst, dsz),
+                ) {
+                    let s =
+                        unsafe { std::slice::from_raw_parts(sm.as_ptr(), 8 * 10 * slice_bytes) };
+                    let d = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dsz) };
+                    for r in 0..n_acc {
+                        let blk = ((base_pos + r as i32).max(0) / 4) as usize;
+                        if blk < 4096 {
+                            for layer in 0..10usize {
+                                let s_off = (r * 10 + layer) * slice_bytes;
+                                let d_off = (layer * 4096 + blk) * slice_bytes;
+                                d[d_off..d_off + slice_bytes]
+                                    .copy_from_slice(&s[s_off..s_off + slice_bytes]);
+                                let _ = self.ctx.flush_cache(dst + d_off as u64, slice_bytes);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -669,7 +681,35 @@ impl Engine {
             self.ctx.upload(ptr, &bytes[..take])?;
             self.ctx.flush_cache(ptr, sz)?;
         }
+        if let Some((ptr, sz)) = self.slots.cos_block_base {
+            let blk = pos.max(0) / 4;
+            let bytes = blk.to_le_bytes();
+            self.ctx.upload(ptr, &bytes)?;
+            self.ctx.flush_cache(ptr, sz.min(64))?;
+        }
         if self.rope.len() >= 2 * ROPE_HALF_BYTES {
+            let blk = (pos.max(0) / 4) as usize;
+            let idx_len = 4 * 64;
+            for (slot, is_sin) in [(self.slots.index_cos, false), (self.slots.index_sin, true)] {
+                if let Some((ptr, sz)) = slot {
+                    let take = idx_len.min(sz);
+                    if let Some(m) = self.ctx.mapped(ptr, take) {
+                        let dst = unsafe { std::slice::from_raw_parts_mut(m.as_ptr(), take) };
+                        for off in 0..4usize {
+                            let base = off * 64;
+                            if base + 64 <= take {
+                                let row = (blk + off) % ROPE_POSITIONS;
+                                let r_off = if is_sin { ROPE_HALF_BYTES } else { 0 }
+                                    + row * ROPE_ROW_F32_BYTES;
+                                dst[base..base + 64].copy_from_slice(&f32_row_to_bf16_bytes(
+                                    &self.rope[r_off..r_off + ROPE_ROW_F32_BYTES],
+                                ));
+                            }
+                        }
+                        self.ctx.flush_cache(ptr, take)?;
+                    }
+                }
+            }
             let write_len = (q as usize) * 64;
             if let Some((ptr, sz)) = self.slots.q_cos {
                 let take = write_len.min(sz);
@@ -1887,7 +1927,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         history.push(pt);
                         let (_, _) = engine.step(pos, pos + 1, pt, &history)?;
                         if dflash {
-                            engine.commit_verify_state(1);
+                            engine.commit_verify_state(pos, 1);
                             let _ = engine.run_dflash_draft(pos, 1, pt, MASK_TOKEN_ID)?;
                         }
                         pos += 1;
@@ -1933,7 +1973,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let n_acc = accepted.len();
                         let new_anchor = accepted[n_acc - 1];
                         prev_accepted = n_acc;
-                        engine.commit_verify_state(n_acc);
+                        engine.commit_verify_state(pos, n_acc);
                         let t_dfl = Instant::now();
                         next_draft =
                             engine.run_dflash_draft(pos, n_acc, new_anchor, MASK_TOKEN_ID)?;

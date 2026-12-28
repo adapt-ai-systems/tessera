@@ -300,12 +300,12 @@ impl PleConfig {
         let prev1 = if history.len() >= 2 {
             i64::from(history[history.len() - 2])
         } else {
-            0
+            i64::from(BOS_TOKEN_ID)
         };
         let prev2 = if history.len() >= 3 {
             i64::from(history[history.len() - 3])
         } else {
-            0
+            i64::from(BOS_TOKEN_ID)
         };
         let two = cur.wrapping_mul(self.multipliers[0]) ^ prev1.wrapping_mul(self.multipliers[1]);
         let m2 = self.multipliers.get(2).copied().unwrap_or(0);
@@ -896,8 +896,9 @@ impl Engine {
                     let inj_valid = inj_len.clamp(1, 8);
                     for r in 0..8usize {
                         for c in 0..2064usize {
-                            let valid =
-                                c < win_valid || (2048..2048 + inj_valid).contains(&c) || c >= 2056;
+                            let valid = c < win_valid
+                                || (2048..2048 + inj_valid).contains(&c)
+                                || (c >= 2056 && (c - 2056) <= r);
                             let off = (r * 2064 + c) * 4;
                             dst[off..off + 4].copy_from_slice(if valid { &zero } else { &neg });
                         }
@@ -905,40 +906,38 @@ impl Engine {
                     let _ = self.ctx.flush_cache(dst_ptr, dst_sz);
                 }
             }
-            // [03..06] cos_inj/sin_inj at inj_pos, cos_blk/sin_blk at inj_pos + inj_len
+            // [03..06] DFlash2 head_dim=128 RoPE (64 distinct freqs, theta=1e7)
             let pos_after = inj_pos + inj_len.clamp(1, 8) as i32;
-            if self.rope.len() >= 2 * ROPE_HALF_BYTES {
-                for (slot, (base_pos, is_sin)) in [
-                    (3usize, (inj_pos, false)),
-                    (4usize, (inj_pos, true)),
-                    (5usize, (pos_after, false)),
-                    (6usize, (pos_after, true)),
-                ] {
-                    let dst_ptr = self.dfl_in[slot];
-                    let dst_sz = 8 * 64 * 4;
-                    if let Some(dm) = self.ctx.mapped(dst_ptr, dst_sz) {
-                        let dst = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dst_sz) };
-                        for r in 0..8usize {
-                            let row = ((base_pos + r as i32).max(0) as usize) % ROPE_POSITIONS;
-                            let r_off =
-                                if is_sin { ROPE_HALF_BYTES } else { 0 } + row * ROPE_ROW_F32_BYTES;
-                            let src = &self.rope[r_off..r_off + ROPE_ROW_F32_BYTES];
-                            let d_off = r * 64 * 4;
-                            dst[d_off..d_off + 128].copy_from_slice(src);
-                            dst[d_off + 128..d_off + 256].copy_from_slice(src);
+            for (slot, (base_pos, is_sin)) in [
+                (3usize, (inj_pos, false)),
+                (4usize, (inj_pos, true)),
+                (5usize, (pos_after, false)),
+                (6usize, (pos_after, true)),
+            ] {
+                let dst_ptr = self.dfl_in[slot];
+                let dst_sz = 8 * 64 * 4;
+                if let Some(dm) = self.ctx.mapped(dst_ptr, dst_sz) {
+                    let dst = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dst_sz) };
+                    for r in 0..8usize {
+                        let p = (base_pos + r as i32).max(0) as f64;
+                        let d_off = r * 64 * 4;
+                        for i in 0..64usize {
+                            let inv = 10_000_000.0f64.powf(-((2 * i) as f64) / 128.0);
+                            let angle = p * inv;
+                            let val = (if is_sin { angle.sin() } else { angle.cos() }) as f32;
+                            dst[d_off + i * 4..d_off + i * 4 + 4]
+                                .copy_from_slice(&val.to_le_bytes());
                         }
-                        let _ = self.ctx.flush_cache(dst_ptr, dst_sz);
                     }
+                    self.ctx.flush_cache(dst_ptr, dst_sz)?;
                 }
             }
         }
         self.ctx.run_sync(dfl, &self.dfl_in, &self.dfl_out)?;
-        // Copy only accepted rows (0..inj_len) into k_cache/v_cache at inj_pos % 2048
+        // Copy only accepted rows (0..inj_len) with per-row % 2048 wrap into k_cache/v_cache
         if self.dfl_in.len() >= 9 && self.dfl_out.len() >= 2 {
-            let win_pos = (inj_pos.max(0) as usize) % 2048;
-            let max_rows = inj_len.clamp(1, 8).min(2048 - win_pos);
+            let n_rows = inj_len.clamp(1, 8);
             let row_bytes = 128 * 2;
-            let slice_bytes = max_rows * row_bytes;
             for (out_i, in_i) in [(0usize, 7usize), (1usize, 8usize)] {
                 let s_ptr = self.dfl_out[out_i];
                 let d_ptr = self.dfl_in[in_i];
@@ -950,12 +949,15 @@ impl Engine {
                 {
                     let src = unsafe { std::slice::from_raw_parts(sm.as_ptr(), s_sz) };
                     let dst = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), d_sz) };
-                    for h in 0..10usize {
-                        let s_off = h * 8 * row_bytes;
-                        let d_off = (h * 2048 + win_pos) * row_bytes;
-                        dst[d_off..d_off + slice_bytes]
-                            .copy_from_slice(&src[s_off..s_off + slice_bytes]);
-                        self.ctx.flush_cache(d_ptr + d_off as u64, slice_bytes)?;
+                    for r in 0..n_rows {
+                        let win_pos = ((inj_pos + r as i32).max(0) as usize) % 2048;
+                        for h in 0..10usize {
+                            let s_off = (h * 8 + r) * row_bytes;
+                            let d_off = (h * 2048 + win_pos) * row_bytes;
+                            dst[d_off..d_off + row_bytes]
+                                .copy_from_slice(&src[s_off..s_off + row_bytes]);
+                            self.ctx.flush_cache(d_ptr + d_off as u64, row_bytes)?;
+                        }
                     }
                 }
             }
@@ -978,6 +980,20 @@ impl Engine {
             }
         }
         Ok(self.read_draft_tokens(mask_id))
+    }
+
+    fn prefill_batch(
+        &self,
+        pos: i32,
+        kv_len: i32,
+        toks: &[u32],
+        history: &[u32],
+        prev_accepted: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.write_step_state(pos, kv_len, toks, history, prev_accepted)?;
+        self.ctx
+            .run_sync(&self.loop_model, &self.loop_in, &self.loop_out)?;
+        Ok(())
     }
 
     fn step_batch(
@@ -1989,15 +2005,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut history: Vec<u32> = Vec::with_capacity(prompt_ids.len() + max_tokens);
 
                 const MASK_TOKEN_ID: u32 = 248_077;
+                let mut prev_accepted = 0usize;
                 if prompt_ids.len() > 1 {
-                    for &pt in &prompt_ids[..prompt_ids.len() - 1] {
-                        history.push(pt);
-                        let (_, _) = engine.step(pos, pos + 1, pt, &history)?;
-                        if dflash {
-                            engine.commit_verify_state(pos, 1)?;
-                            let _ = engine.run_dflash_draft(pos, 1, pt, MASK_TOKEN_ID)?;
+                    let pre = &prompt_ids[..prompt_ids.len() - 1];
+                    if dflash {
+                        for chunk in pre.chunks(8) {
+                            history.extend_from_slice(chunk);
+                            engine.prefill_batch(pos, pos + 1, chunk, &history, prev_accepted)?;
+                            let q = chunk.len();
+                            engine.commit_verify_state(pos, q)?;
+                            let last = *chunk.last().unwrap_or(&BOS_TOKEN_ID);
+                            let _ = engine.run_dflash_draft(pos, q, last, MASK_TOKEN_ID)?;
+                            pos += q as i32;
+                            prev_accepted = q;
                         }
-                        pos += 1;
+                    } else {
+                        for &pt in pre {
+                            history.push(pt);
+                            let (_, _) = engine.step(pos, pos + 1, pt, &history)?;
+                            pos += 1;
+                            prev_accepted = 1;
+                        }
                     }
                     cur_tok = *prompt_ids.last().unwrap_or(&BOS_TOKEN_ID);
                 } else if let Some(&first) = prompt_ids.first() {
@@ -2014,7 +2042,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut ids = Vec::with_capacity(max_tokens);
                 let mut hit_eos = false;
                 let mut round_idx = 0usize;
-                let mut prev_accepted = if pos > 0 { 1usize } else { 0usize };
                 let mut next_draft = [MASK_TOKEN_ID; 7];
                 while ids.len() < max_tokens && !hit_eos {
                     let (ms, accepted_toks) = if dflash {

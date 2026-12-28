@@ -139,6 +139,7 @@ impl Engine {
         let take = hc_row.len().min(sz);
         self.ctx.upload(ptr, &hc_row[..take])?;
         self.ctx.flush_cache(ptr, sz)?;
+        eprintln!("  [step] embd tok={tok_id} take={take} ok");
         Ok(())
     }
 
@@ -196,15 +197,21 @@ impl Engine {
         use tessera_gpukit::device::Device;
 
         self.write_step_state(pos, kv_len, tok_id)?;
+        eprintln!("  [step] pos={pos} kv_len={kv_len} state ok, launching loop");
         let t0 = Instant::now();
         self.ctx
             .run_sync(&self.loop_model, &self.loop_in, &self.loop_out)?;
+        eprintln!(
+            "  [step] loop ok ({:.1}ms), launching head",
+            t0.elapsed().as_secs_f64() * 1e3
+        );
         self.ctx
             .run_sync(&self.head_model, &self.head_in, &self.head_out)?;
         if let Some(ref dfl) = self.dfl_model {
             self.ctx.run_sync(dfl, &self.dfl_in, &self.dfl_out)?;
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        eprintln!("  [step] head ok ({elapsed_ms:.1}ms)");
 
         let mut argmax = 0i32;
         if let Some(&out0) = self.head_out.first() {

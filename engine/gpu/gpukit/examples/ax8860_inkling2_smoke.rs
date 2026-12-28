@@ -85,9 +85,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let args: Vec<String> = env::args().collect();
     let Some(model_dir) = args.get(1) else {
-        return Err("usage: ax8860_inkling2_smoke <model_dir> [layer]".into());
+        return Err("usage: ax8860_inkling2_smoke <model_dir> [layer] [--cached]".into());
     };
-    let layer: usize = args.get(2).map_or(Ok(0), |s| s.parse())?;
+    let use_cached = args.iter().any(|a| a == "--cached");
+    let layer: usize = args
+        .get(2)
+        .filter(|a| *a != "--cached")
+        .map_or(Ok(0), |s| s.parse())?;
     let root = Path::new(model_dir);
 
     let cfg: serde_json::Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
@@ -136,15 +140,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         plat.name, plat.arch, plat.driver, plat.units
     );
 
-    let ptr = ctx.alloc(t_bytes)?;
+    let mode = if use_cached { "cached" } else { "uncached" };
+    let ptr = if use_cached {
+        ctx.alloc_cached(t_bytes)?
+    } else {
+        ctx.alloc(t_bytes)?
+    };
     let res = (|| -> Result<(), Box<dyn std::error::Error>> {
         let phy = ctx.phys_addr(ptr)?;
         let t0 = Instant::now();
         ctx.upload(ptr, &host)?;
+        if use_cached {
+            ctx.flush_cache(ptr, t_bytes)?;
+        }
         let up_us = t0.elapsed().as_secs_f64() * 1e6;
 
         let mut verify = vec![0u8; t_bytes];
         let t1 = Instant::now();
+        if use_cached {
+            ctx.invalidate_cache(ptr, t_bytes)?;
+        }
         ctx.download(ptr, &mut verify)?;
         let dn_us = t1.elapsed().as_secs_f64() * 1e6;
 
@@ -157,7 +172,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let up_gbps = (t_bytes as f64) / (up_us * 1e3);
         let dn_gbps = (t_bytes as f64) / (dn_us * 1e3);
         println!(
-            "CMM ROUNDTRIP phy={phy:#x} bytes={t_bytes} diffs={diffs} up={up_us:.1}us ({up_gbps:.2} GB/s) dn={dn_us:.1}us ({dn_gbps:.2} GB/s)"
+            "CMM ROUNDTRIP ({mode}) phy={phy:#x} bytes={t_bytes} diffs={diffs} up={up_us:.1}us ({up_gbps:.2} GB/s) dn={dn_us:.1}us ({dn_gbps:.2} GB/s)"
         );
         if diffs != 0 {
             return Err(format!("CMM roundtrip mismatch: {diffs} differing bytes").into());

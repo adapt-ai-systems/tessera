@@ -140,6 +140,71 @@ impl Context {
         })))
     }
 
+    /// Allocate cacheable CMM memory for fast CPU reads.
+    pub fn alloc_cached(&self, size: usize) -> Result<u64, Error> {
+        let alloc_fn =
+            self.0.api.mem_alloc_cached.ok_or_else(|| {
+                Error::Ax8860("AX_SYS_MemAllocCached symbol unavailable".to_string())
+            })?;
+        let alloc_size = size.max(64);
+        let mut phy: u64 = 0;
+        let mut vir: *mut c_void = null_mut();
+        check(
+            unsafe {
+                alloc_fn(
+                    &mut phy,
+                    &mut vir,
+                    alloc_size as u64,
+                    CMM_ALIGN,
+                    CMM_TAG.as_ptr() as *const c_char,
+                )
+            },
+            "AX_SYS_MemAllocCached",
+        )?;
+        if vir.is_null() {
+            return Err(Error::Ax8860(
+                "AX_SYS_MemAllocCached returned null address".to_string(),
+            ));
+        }
+        let addr = vir as u64;
+        let mut allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
+        allocs.insert(
+            addr,
+            CmmBlock {
+                phy_addr: phy,
+                size: alloc_size,
+            },
+        );
+        Ok(addr)
+    }
+
+    /// Flush dirty CPU cache lines to CMM.
+    pub fn flush_cache(&self, vir_ptr: u64, size: usize) -> Result<(), Error> {
+        let flush_fn =
+            self.0.api.mflush_cache.ok_or_else(|| {
+                Error::Ax8860("AX_SYS_MflushCache symbol unavailable".to_string())
+            })?;
+        let phy = self.phys_addr(vir_ptr)?;
+        self.checked_span(vir_ptr, size)?;
+        check(
+            unsafe { flush_fn(phy, vir_ptr as *mut c_void, size as u64) },
+            "AX_SYS_MflushCache",
+        )
+    }
+
+    /// Invalidate CPU cache lines before reading CMM.
+    pub fn invalidate_cache(&self, vir_ptr: u64, size: usize) -> Result<(), Error> {
+        let inv_fn = self.0.api.minvalidate_cache.ok_or_else(|| {
+            Error::Ax8860("AX_SYS_MinvalidateCache symbol unavailable".to_string())
+        })?;
+        let phy = self.phys_addr(vir_ptr)?;
+        self.checked_span(vir_ptr, size)?;
+        check(
+            unsafe { inv_fn(phy, vir_ptr as *mut c_void, size as u64) },
+            "AX_SYS_MinvalidateCache",
+        )
+    }
+
     /// Physical address of a buffer from `Device::alloc`.
     pub fn phys_addr(&self, vir_ptr: u64) -> Result<u64, Error> {
         let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());

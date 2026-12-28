@@ -1293,17 +1293,38 @@ fn write_http(
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
-fn extract_prompt(req: &serde_json::Value) -> String {
+const IM_START_ID: u32 = 248_045;
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+const IM_END_ID: u32 = 248_046;
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+const THINK_START_ID: u32 = 248_068;
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+const THINK_END_ID: u32 = 248_069;
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+fn encode_chat_prompt(req: &serde_json::Value, vocab: &Vocab) -> Vec<u32> {
     if let Some(arr) = req.get("messages").and_then(|v| v.as_array())
-        && let Some(last) = arr.last()
-        && let Some(s) = last.get("content").and_then(|v| v.as_str())
+        && !arr.is_empty()
     {
-        return s.to_string();
+        let mut out = Vec::new();
+        for msg in arr {
+            let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            out.push(IM_START_ID);
+            out.extend(vocab.encode(&format!("{role}\n{content}")));
+            out.push(IM_END_ID);
+            out.extend(vocab.encode("\n"));
+        }
+        out.push(IM_START_ID);
+        out.extend(vocab.encode("assistant\n"));
+        out.push(THINK_START_ID);
+        out.extend(vocab.encode("\n\n"));
+        out.push(THINK_END_ID);
+        out.extend(vocab.encode("\n\n"));
+        return out;
     }
-    req.get("prompt")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string()
+    let raw = req.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+    vocab.encode(raw)
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
@@ -1913,8 +1934,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or(16)
                     .max(1) as usize;
                 let stream_mode = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-                let prompt_text = extract_prompt(&req);
-                let prompt_ids = vocab.encode(&prompt_text);
+                let prompt_ids = encode_chat_prompt(&req, &vocab);
                 engine.reset_state()?;
                 let mut pos = 0i32;
                 let mut cur_tok = BOS_TOKEN_ID;
@@ -2006,6 +2026,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if ids.len() >= max_tokens {
                             break;
                         }
+                        if next_u == EOS_TOKEN_ID || next_u == IM_END_ID || next_u == BOS_TOKEN_ID {
+                            hit_eos = true;
+                            break;
+                        }
                         if dflash && idx == 0 {
                             history.push(cur_tok);
                         } else if dflash {
@@ -2035,10 +2059,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let _ = stream.flush();
                         }
                         cur_tok = next_u;
-                        if next_u == EOS_TOKEN_ID {
-                            hit_eos = true;
-                            break;
-                        }
                     }
                     pos += if dflash { n_acc as i32 } else { step_inc };
                 }

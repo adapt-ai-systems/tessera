@@ -265,6 +265,10 @@ struct StepSlots {
     ple_state: Option<(u64, usize)>,
     gdn_state_sel: Option<(u64, usize)>,
     gdn_conv_sel: Option<(u64, usize)>,
+    qsa_raw_tail: Option<(u64, usize)>,
+    ple_tmp: Option<(u64, usize)>,
+    feat_out: Option<(u64, usize)>,
+    cache_location: Option<(u64, usize)>,
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
@@ -311,6 +315,9 @@ impl Engine {
             self.slots.ple_state,
             self.slots.gdn_state_sel,
             self.slots.gdn_conv_sel,
+            self.slots.qsa_raw_tail,
+            self.slots.ple_tmp,
+            self.slots.feat_out,
         ]
         .into_iter()
         .flatten()
@@ -391,6 +398,15 @@ impl Engine {
             self.ctx.flush_cache(ptr, sz)?;
         }
         if let Some((ptr, sz)) = self.slots.positions {
+            let mut bytes = Vec::with_capacity((q as usize) * 4);
+            for off in 0..q {
+                bytes.extend_from_slice(&(pos + off).to_le_bytes());
+            }
+            let take = bytes.len().min(sz);
+            self.ctx.upload(ptr, &bytes[..take])?;
+            self.ctx.flush_cache(ptr, sz)?;
+        }
+        if let Some((ptr, sz)) = self.slots.cache_location {
             let mut bytes = Vec::with_capacity((q as usize) * 4);
             for off in 0..q {
                 bytes.extend_from_slice(&(pos + off).to_le_bytes());
@@ -795,6 +811,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ple_state: None,
         gdn_state_sel: None,
         gdn_conv_sel: None,
+        qsa_raw_tail: None,
+        ple_tmp: None,
+        feat_out: None,
+        cache_location: None,
     };
 
     let t_load = Instant::now();
@@ -827,7 +847,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let ptr = if bytes > 256 * 1024 * 1024 {
-            pool.alloc_uncached(bytes)?
+            let p = pool.alloc_uncached(bytes)?;
+            let zero_len = if name == "qsa_index_cache" {
+                bytes
+            } else {
+                bytes.min(256 * 1024 * 1024)
+            };
+            if let Some(m) = ctx_ref.mapped(p, zero_len) {
+                unsafe { std::ptr::write_bytes(m.as_ptr(), 0, zero_len) };
+                eprintln!(
+                    "  [init] zeroed {name} {}/{bytes} bytes (uncached)",
+                    zero_len
+                );
+            }
+            p
         } else {
             let p = pool.alloc_cached(bytes)?;
             ctx_ref.zero(p, bytes)?;
@@ -854,6 +887,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "ple_state" => slots.ple_state = Some((p, bytes)),
                 "gdn_state_sel" => slots.gdn_state_sel = Some((p, bytes)),
                 "gdn_conv_sel" => slots.gdn_conv_sel = Some((p, bytes)),
+                "qsa_raw_tail" => slots.qsa_raw_tail = Some((p, bytes)),
+                "ple_tmp" => slots.ple_tmp = Some((p, bytes)),
+                "feat_out" => slots.feat_out = Some((p, bytes)),
+                "cache_location" => {
+                    eprintln!("  [init] cache_location bytes={bytes}");
+                    slots.cache_location = Some((p, bytes));
+                }
                 _ => {}
             }
             p

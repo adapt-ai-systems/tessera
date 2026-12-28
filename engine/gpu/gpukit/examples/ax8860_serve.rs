@@ -374,6 +374,10 @@ struct StepSlots {
     ple_tmp: Option<(u64, usize)>,
     feat_out: Option<(u64, usize)>,
     feat_rows_out: Option<(u64, usize)>,
+    ple_state_rows_out: Option<(u64, usize)>,
+    gdn_conv_rows: [Option<(u64, usize)>; 8],
+    gdn_rec_in: Option<(u64, usize)>,
+    gdn_rec_out: Option<(u64, usize)>,
     cache_location: Option<(u64, usize)>,
 }
 
@@ -433,6 +437,9 @@ impl Engine {
             self.slots.ple_tmp,
             self.slots.feat_out,
             self.slots.feat_rows_out,
+            self.slots.ple_state_rows_out,
+            self.slots.gdn_rec_in,
+            self.slots.gdn_rec_out,
         ]
         .into_iter()
         .flatten()
@@ -440,7 +447,53 @@ impl Engine {
             self.ctx.zero(ptr, sz)?;
             let _ = self.ctx.flush_cache(ptr, sz);
         }
+        for slot in self.slots.gdn_conv_rows.into_iter().flatten() {
+            self.ctx.zero(slot.0, slot.1)?;
+            let _ = self.ctx.flush_cache(slot.0, slot.1);
+        }
         Ok(())
+    }
+
+    fn commit_verify_state(&self, accepted: usize) {
+        use tessera_gpukit::device::Device;
+        let k = accepted.clamp(1, 8) - 1;
+        if let (Some((src, ssz)), Some((dst, dsz))) =
+            (self.slots.gdn_conv_rows[k], self.slots.gdn_conv)
+        {
+            let len = ssz.min(dsz);
+            let _ = self.ctx.invalidate_cache(src, len);
+            if let (Some(sm), Some(dm)) = (self.ctx.mapped(src, len), self.ctx.mapped(dst, len)) {
+                unsafe { std::ptr::copy_nonoverlapping(sm.as_ptr(), dm.as_ptr(), len) };
+                let _ = self.ctx.flush_cache(dst, len);
+            }
+        }
+        if let (Some((src, ssz)), Some((dst, dsz))) =
+            (self.slots.ple_state_rows_out, self.slots.ple_state)
+        {
+            let stride = dsz;
+            let off = k * stride;
+            if off + stride <= ssz {
+                let _ = self.ctx.invalidate_cache(src + off as u64, stride);
+                if let (Some(sm), Some(dm)) =
+                    (self.ctx.mapped(src, ssz), self.ctx.mapped(dst, stride))
+                {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(sm.as_ptr().add(off), dm.as_ptr(), stride)
+                    };
+                    let _ = self.ctx.flush_cache(dst, stride);
+                }
+            }
+        }
+        if let (Some((src, ssz)), Some((dst, dsz))) =
+            (self.slots.gdn_rec_out, self.slots.gdn_rec_in)
+        {
+            let len = ssz.min(dsz);
+            let _ = self.ctx.invalidate_cache(src, len);
+            if let (Some(sm), Some(dm)) = (self.ctx.mapped(src, len), self.ctx.mapped(dst, len)) {
+                unsafe { std::ptr::copy_nonoverlapping(sm.as_ptr(), dm.as_ptr(), len) };
+                let _ = self.ctx.flush_cache(dst, len);
+            }
+        }
     }
 
     fn write_token_embds(&self, toks: &[u32]) -> Result<(), Box<dyn std::error::Error>> {
@@ -1100,6 +1153,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ple_tmp: None,
         feat_out: None,
         feat_rows_out: None,
+        ple_state_rows_out: None,
+        gdn_conv_rows: [None; 8],
+        gdn_rec_in: None,
+        gdn_rec_out: None,
         cache_location: None,
     };
 
@@ -1190,6 +1247,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "ple_tmp" => slots.ple_tmp = Some((p, bytes)),
                 "feat_out" => slots.feat_out = Some((p, bytes)),
                 "feat_rows_out" => slots.feat_rows_out = Some((p, bytes)),
+                "ple_state_rows_out" => slots.ple_state_rows_out = Some((p, bytes)),
+                "gdn_rec_in" => slots.gdn_rec_in = Some((p, bytes)),
+                "gdn_rec_out" => slots.gdn_rec_out = Some((p, bytes)),
+                "gdn_conv_row0" => slots.gdn_conv_rows[0] = Some((p, bytes)),
+                "gdn_conv_row1" => slots.gdn_conv_rows[1] = Some((p, bytes)),
+                "gdn_conv_row2" => slots.gdn_conv_rows[2] = Some((p, bytes)),
+                "gdn_conv_row3" => slots.gdn_conv_rows[3] = Some((p, bytes)),
+                "gdn_conv_row4" => slots.gdn_conv_rows[4] = Some((p, bytes)),
+                "gdn_conv_row5" => slots.gdn_conv_rows[5] = Some((p, bytes)),
+                "gdn_conv_row6" => slots.gdn_conv_rows[6] = Some((p, bytes)),
+                "gdn_conv_row7" => slots.gdn_conv_rows[7] = Some((p, bytes)),
                 "cache_location" => {
                     eprintln!("  [init] cache_location bytes={bytes}");
                     slots.cache_location = Some((p, bytes));
@@ -1548,6 +1616,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     for &pt in &prompt_ids[..prompt_ids.len() - 1] {
                         history.push(pt);
                         let (_, _) = engine.step(pos, pos + 1, pt, &history)?;
+                        if dflash {
+                            engine.commit_verify_state(1);
+                        }
                         pos += 1;
                     }
                     cur_tok = *prompt_ids.last().unwrap_or(&BOS_TOKEN_ID);
@@ -1585,9 +1656,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 break;
                             }
                         }
+                        let n_acc = accepted.len();
+                        engine.commit_verify_state(n_acc);
                         eprintln!(
-                            "  [dflash] round={round_idx} pos={pos} accepted={}/8 ms={ms:.2}",
-                            accepted.len()
+                            "  [dflash] round={round_idx} pos={pos} accepted={n_acc}/8 ms={ms:.2}"
                         );
                         round_idx += 1;
                         (ms, accepted)

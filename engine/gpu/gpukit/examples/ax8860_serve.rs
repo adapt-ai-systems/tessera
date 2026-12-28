@@ -410,6 +410,7 @@ struct Engine {
     state_active_zero: bool,
     diag: bool,
     dflash_trace: bool,
+    swap_gdn_rec: bool,
     rope: Vec<u8>,
     ple: Option<PleConfig>,
     gguf_file: Option<std::fs::File>,
@@ -423,9 +424,6 @@ struct Engine {
     dfl_model: Option<tessera_gpukit::ax8860::Kernel>,
     dfl_in: Vec<u64>,
     dfl_out: Vec<u64>,
-    inj_model: Option<tessera_gpukit::ax8860::Kernel>,
-    inj_in: Vec<u64>,
-    inj_out: Vec<u64>,
     ver_probe: Vec<(String, u64, usize)>,
     _pool: CmmPool<'static>,
 }
@@ -532,12 +530,17 @@ impl Engine {
                 }
             }
         }
-        // O(1) zero-copy pointer swap of gdn_state <-> gdn_state_fold (avoids 62.9 MB memcpy/round)
+        // Swap gdn_state and gdn_state_fold pointers in O(1).
         if let (Some(si), Some(fi)) = (self.slots.gdn_state_idx, self.slots.gdn_state_fold_idx) {
             self.loop_in.swap(si, fi);
             std::mem::swap(&mut self.slots.gdn_state, &mut self.slots.gdn_state_fold);
         }
-        if let (Some((src, ssz)), Some((dst, dsz))) =
+        if self.swap_gdn_rec
+            && let (Some(ri), Some(ro)) = (self.slots.gdn_rec_in_idx, self.slots.gdn_rec_out_idx)
+        {
+            self.loop_in.swap(ri, ro);
+            std::mem::swap(&mut self.slots.gdn_rec_in, &mut self.slots.gdn_rec_out);
+        } else if let (Some((src, ssz)), Some((dst, dsz))) =
             (self.slots.gdn_rec_out, self.slots.gdn_rec_in)
         {
             let len = ssz.min(dsz);
@@ -835,7 +838,7 @@ impl Engine {
             return Ok([mask_id; 7]);
         };
         if self.dfl_in.len() >= 9 {
-            // [00] feats: transpose feat_rows_out [5, 8, 2048] bf16 -> [8, 10240] bf16
+            // [00] feats: transpose [5, 8, 2048] -> [8, 10240] bf16
             if let Some((fp, fsz)) = self.slots.feat_rows_out {
                 let _ = self.ctx.invalidate_cache(fp, fsz);
                 let dst_ptr = self.dfl_in[0];
@@ -885,7 +888,7 @@ impl Engine {
                     let _ = self.ctx.flush_cache(dst_ptr, dst_sz);
                 }
             }
-            // [02] bias: [8, 2064] f32
+            // [02] bias: [8, 2064] f32 with Mask::Back(2047) sliding-window eviction
             {
                 let dst_ptr = self.dfl_in[2];
                 let dst_sz = 8 * 2064 * 4;
@@ -893,13 +896,26 @@ impl Engine {
                     let dst = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dst_sz) };
                     let neg = (-1.0e4f32).to_le_bytes();
                     let zero = 0.0f32.to_le_bytes();
-                    let win_valid = (inj_pos.max(0) as usize).min(2048);
+                    let inj_u = inj_pos.max(0) as usize;
                     let inj_valid = inj_len.clamp(1, 8);
+                    let ring_full = inj_u >= 2048;
+                    let ring_head = inj_u % 2048;
                     for r in 0..8usize {
+                        let mask_oldest = inj_valid + r + 1;
+                        let q_pos = inj_u + inj_valid + r;
                         for c in 0..2064usize {
-                            let valid = c < win_valid
-                                || (2048..2048 + inj_valid).contains(&c)
-                                || (c >= 2056 && (c - 2056) <= r);
+                            let valid = if c < 2048 {
+                                if ring_full {
+                                    let age = (c + 2048 - ring_head) % 2048;
+                                    age >= mask_oldest
+                                } else {
+                                    c < inj_u && q_pos - c < 2048
+                                }
+                            } else if c < 2056 {
+                                c < 2048 + inj_valid
+                            } else {
+                                (c - 2056) <= r
+                            };
                             let off = (r * 2064 + c) * 4;
                             dst[off..off + 4].copy_from_slice(if valid { &zero } else { &neg });
                         }
@@ -935,7 +951,7 @@ impl Engine {
             }
         }
         self.ctx.run_sync(dfl, &self.dfl_in, &self.dfl_out)?;
-        // Copy only accepted rows (0..inj_len) with per-row % 2048 wrap into k_cache/v_cache
+        // Copy accepted rows 0..inj_len with % 2048 ring wrap.
         if self.dfl_in.len() >= 9 && self.dfl_out.len() >= 2 {
             let n_rows = inj_len.clamp(1, 8);
             let row_bytes = 128 * 2;
@@ -1013,23 +1029,6 @@ impl Engine {
         let t0 = Instant::now();
         self.ctx
             .run_sync(&self.loop_model, &self.loop_in, &self.loop_out)?;
-        if let Some(ref inj) = self.inj_model {
-            if let (Some((fp, fsz)), Some(&inj0)) = (self.slots.feat_out, self.inj_in.first()) {
-                let inj0_sz = inj.inputs()[0].bytes.max(64) as usize;
-                let copy_len = fsz.min(inj0_sz);
-                if let (Some(src_m), Some(dst_m)) = (
-                    self.ctx.mapped(fp, copy_len),
-                    self.ctx.mapped(inj0, copy_len),
-                ) {
-                    let _ = self.ctx.invalidate_cache(fp, copy_len);
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(src_m.as_ptr(), dst_m.as_ptr(), copy_len);
-                    }
-                    let _ = self.ctx.flush_cache(inj0, copy_len);
-                }
-            }
-            self.ctx.run_sync(inj, &self.inj_in, &self.inj_out)?;
-        }
         self.ctx
             .run_sync(&self.head_model, &self.head_in, &self.head_out)?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -1403,12 +1402,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut state_active_zero = false;
     let mut diag = false;
     let mut dflash_trace = false;
+    let mut swap_gdn_rec = false;
+    let mut prefill_chunk = 1usize;
     let mut dfl_axmodel =
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dfl_step_fused_mxfp8.axmodel");
     let mut dflash_pack =
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dflash_pack.json");
-    let mut dfl_inject_axmodel =
-        PathBuf::from("/mnt/models/deploy_1223/35b/1m/drafter_pack/dfl_inject256_mxfp8.axmodel");
     let mut ver_head_axmodel: Option<PathBuf> = None;
 
     let mut args = env::args().skip(1);
@@ -1422,6 +1421,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--state-active-zero" => state_active_zero = true,
             "--diag" => diag = true,
             "--dflash-trace" => dflash_trace = true,
+            "--swap-gdn-rec" => swap_gdn_rec = true,
+            "--prefill-chunk" => {
+                prefill_chunk = args
+                    .next()
+                    .ok_or("missing value for --prefill-chunk")?
+                    .parse::<usize>()?
+                    .clamp(1, 8);
+            }
             "--dfl-axmodel" => {
                 dfl_axmodel = PathBuf::from(args.next().ok_or("missing value for --dfl-axmodel")?)
             }
@@ -1429,10 +1436,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 dflash_pack = PathBuf::from(args.next().ok_or("missing value for --dflash-pack")?)
             }
             "--dfl-inject-axmodel" => {
-                dfl_inject_axmodel = PathBuf::from(
-                    args.next()
-                        .ok_or("missing value for --dfl-inject-axmodel")?,
-                )
+                let _ = args
+                    .next()
+                    .ok_or("missing value for --dfl-inject-axmodel")?;
             }
             "--ver-head-axmodel" => {
                 ver_head_axmodel = Some(PathBuf::from(
@@ -1732,9 +1738,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dfl_model = None;
     let mut dfl_in = Vec::new();
     let mut dfl_out = Vec::new();
-    let mut _inj_model = None;
-    let mut inj_in = Vec::new();
-    let mut inj_out = Vec::new();
     if dflash {
         let pack_dir = dflash_pack.parent().unwrap_or(kdir.as_path());
         let pack_entries: Vec<(String, BankEntry)> = if dflash_pack.exists() {
@@ -1855,62 +1858,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             dfl_out.push(ptr);
         }
         dfl_model = Some(dm);
-        if dfl_inject_axmodel.exists() {
-            let ib = fs::read(&dfl_inject_axmodel)?;
-            let im = ctx_ref.load_axmodel(&ib)?;
-            drop(ib);
-            let inj_names = [
-                "", "", "", "enc_norm", "fc", "fc_scale", "k_norm", "wk", "wk_scale", "wv",
-                "wv_scale",
-            ];
-            let mut inj_bound = 0usize;
-            for (i, sp) in im.inputs().iter().enumerate() {
-                let bytes = sp.bytes.max(64) as usize;
-                let raw_bytes = sp.bytes as usize;
-                let target_name = inj_names.get(i).copied().unwrap_or("");
-                let found = if !target_name.is_empty() {
-                    pack_entries
-                        .iter()
-                        .find(|(n, e)| n == target_name && e.bytes as usize == raw_bytes)
-                } else {
-                    None
-                };
-                if let Some((_, e)) = found {
-                    let fpath = pack_dir.join(&e.file);
-                    if fpath.exists() {
-                        let p = pool.alloc_cached(bytes)?;
-                        if raw_bytes < bytes {
-                            ctx_ref.zero(p, bytes)?;
-                        }
-                        stream_bank(ctx_ref, &fpath, e.offset, raw_bytes, p)?;
-                        if raw_bytes < bytes {
-                            ctx_ref.flush_cache(p, bytes)?;
-                        }
-                        inj_bound += 1;
-                        inj_in.push(p);
-                        continue;
-                    }
-                }
-                let p = pool.alloc_cached(bytes)?;
-                ctx_ref.zero(p, bytes)?;
-                ctx_ref.flush_cache(p, bytes)?;
-                inj_in.push(p);
-            }
-            for sp in im.outputs() {
-                let bytes = sp.bytes.max(64) as usize;
-                let p = pool.alloc_cached(bytes)?;
-                ctx_ref.zero(p, bytes)?;
-                ctx_ref.flush_cache(p, bytes)?;
-                inj_out.push(p);
-            }
-            eprintln!(
-                "  [init] dfl_inject={} bound={inj_bound}/8 inputs={} outputs={}",
-                dfl_inject_axmodel.display(),
-                im.inputs().len(),
-                im.outputs().len()
-            );
-            _inj_model = Some(im);
-        }
     }
 
     let rope_bytes = rope.len();
@@ -1921,6 +1868,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         state_active_zero,
         diag,
         dflash_trace,
+        swap_gdn_rec,
         rope,
         ple,
         gguf_file,
@@ -1934,9 +1882,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         dfl_model,
         dfl_in,
         dfl_out,
-        inj_model: None,
-        inj_in,
-        inj_out,
         ver_probe,
         _pool: pool,
     };
@@ -2007,16 +1952,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
                 const MASK_TOKEN_ID: u32 = 248_077;
                 let mut prev_accepted = 0usize;
+                let mut next_draft = [MASK_TOKEN_ID; 7];
+                let t_prefill = Instant::now();
                 if prompt_ids.len() > 1 {
                     let pre = &prompt_ids[..prompt_ids.len() - 1];
+                    cur_tok = *prompt_ids.last().unwrap_or(&BOS_TOKEN_ID);
                     if dflash {
-                        for chunk in pre.chunks(1) {
+                        let n_chunks = pre.len().div_ceil(prefill_chunk);
+                        for (ci, chunk) in pre.chunks(prefill_chunk).enumerate() {
+                            let is_last = ci + 1 == n_chunks;
                             history.extend_from_slice(chunk);
-                            engine.prefill_batch(pos, pos + 1, chunk, &history, prev_accepted)?;
                             let q = chunk.len();
+                            engine.prefill_batch(
+                                pos,
+                                pos + q as i32,
+                                chunk,
+                                &history,
+                                prev_accepted,
+                            )?;
                             engine.commit_verify_state(pos, q)?;
-                            let last = *chunk.last().unwrap_or(&BOS_TOKEN_ID);
-                            let _ = engine.run_dflash_draft(pos, q, last, MASK_TOKEN_ID)?;
+                            let anchor = if is_last {
+                                cur_tok
+                            } else {
+                                *chunk.last().unwrap_or(&BOS_TOKEN_ID)
+                            };
+                            let draft = engine.run_dflash_draft(pos, q, anchor, MASK_TOKEN_ID)?;
+                            if is_last {
+                                next_draft = draft;
+                            }
                             pos += q as i32;
                             prev_accepted = q;
                         }
@@ -2028,10 +1991,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             prev_accepted = 1;
                         }
                     }
-                    cur_tok = *prompt_ids.last().unwrap_or(&BOS_TOKEN_ID);
                 } else if let Some(&first) = prompt_ids.first() {
                     cur_tok = first;
                 }
+                let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
 
                 if stream_mode {
                     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -2039,11 +2002,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = stream.flush();
                 }
 
+                let t_decode_wall = Instant::now();
                 let mut total_ms = 0.0f64;
                 let mut ids = Vec::with_capacity(max_tokens);
                 let mut hit_eos = false;
                 let mut round_idx = 0usize;
-                let mut next_draft = [MASK_TOKEN_ID; 7];
                 while ids.len() < max_tokens && !hit_eos {
                     let (ms, accepted_toks) = if dflash {
                         let mut draft = [MASK_TOKEN_ID; 8];
@@ -2140,9 +2103,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     pos += if dflash { n_acc as i32 } else { step_inc };
                 }
+                let wall_ms = t_decode_wall.elapsed().as_secs_f64() * 1e3;
                 let n_gen = ids.len().max(1);
                 let round_ms = total_ms / (n_gen as f64);
                 let tps = (n_gen as f64) * 1e3 / total_ms.max(0.001);
+                let wall_tps = (n_gen as f64) * 1e3 / wall_ms.max(0.001);
+                let wall_ms_per_tok = wall_ms / (n_gen as f64);
+                eprintln!(
+                    "  [wall] mode={mode} prompt={} prefill_ms={prefill_ms:.2} gen={n_gen} wall_ms={wall_ms:.2} tok/s={wall_tps:.2} ms/tok={wall_ms_per_tok:.2} npu_ms={total_ms:.2} npu_tok/s={tps:.2}",
+                    prompt_ids.len()
+                );
                 req_total += 1;
                 tok_total += n_gen as u64;
                 last_round_ms = round_ms;

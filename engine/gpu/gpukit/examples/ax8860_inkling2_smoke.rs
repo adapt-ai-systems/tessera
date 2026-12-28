@@ -70,7 +70,7 @@ fn first_tensor(
             end,
         });
     }
-    Err("safetensors file contains no tensors".into())
+    Err("safetensors file is empty".into())
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]

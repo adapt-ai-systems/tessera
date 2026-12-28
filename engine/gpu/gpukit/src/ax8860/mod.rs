@@ -34,6 +34,46 @@ use runtime::{Api, AxEngineIo, AxEngineIoBuffer, AxEngineIoInfo, check};
 const CMM_ALIGN: u32 = 128;
 const CMM_TAG: &[u8] = b"tessera_ax8860\0";
 
+/// Blocks SIGTERM and SIGINT during `AX_ENGINE_RunSync`.
+#[cfg(target_os = "linux")]
+struct RunSyncSignalGuard {
+    old: libc::sigset_t,
+}
+
+#[cfg(target_os = "linux")]
+impl RunSyncSignalGuard {
+    fn enter() -> Self {
+        let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
+        }
+        Self { old }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RunSyncSignalGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &self.old, null_mut());
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct RunSyncSignalGuard;
+
+#[cfg(not(target_os = "linux"))]
+impl RunSyncSignalGuard {
+    fn enter() -> Self {
+        Self
+    }
+}
+
 struct CmmBlock {
     phy_addr: u64,
     size: usize,
@@ -329,6 +369,7 @@ impl Context {
             p_io_setting: null_mut(),
             u64_reserved: [0; 11],
         };
+        let _sig_guard = RunSyncSignalGuard::enter();
         check(
             unsafe { (model.api.run_sync)(model.handle, &mut io) },
             "AX_ENGINE_RunSync",

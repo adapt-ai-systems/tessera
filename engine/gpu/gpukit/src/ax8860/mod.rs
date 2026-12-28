@@ -241,8 +241,7 @@ impl Context {
             self.0.api.mflush_cache.ok_or_else(|| {
                 Error::Ax8860("AX_SYS_MflushCache symbol unavailable".to_string())
             })?;
-        let phy = self.phys_addr(vir_ptr)?;
-        self.checked_span(vir_ptr, size)?;
+        let phy = self.resolve_span(vir_ptr, size)?;
         check(
             unsafe { flush_fn(phy, vir_ptr as *mut c_void, size as u64) },
             "AX_SYS_MflushCache",
@@ -254,12 +253,37 @@ impl Context {
         let inv_fn = self.0.api.minvalidate_cache.ok_or_else(|| {
             Error::Ax8860("AX_SYS_MinvalidateCache symbol unavailable".to_string())
         })?;
-        let phy = self.phys_addr(vir_ptr)?;
-        self.checked_span(vir_ptr, size)?;
+        let phy = self.resolve_span(vir_ptr, size)?;
         check(
             unsafe { inv_fn(phy, vir_ptr as *mut c_void, size as u64) },
             "AX_SYS_MinvalidateCache",
         )
+    }
+
+    /// Resolves a base or interior CMM span to its physical address.
+    fn resolve_span(&self, vir_ptr: u64, size: usize) -> Result<u64, Error> {
+        let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = allocs.get(&vir_ptr) {
+            if size <= b.size {
+                return Ok(b.phy_addr);
+            }
+            return Err(Error::Ax8860(format!(
+                "CMM span out of bounds: {vir_ptr:#x}+{size} > {}",
+                b.size
+            )));
+        }
+        for (&base, b) in allocs.iter() {
+            if vir_ptr >= base
+                && let Some(off) = vir_ptr.checked_sub(base)
+                && let Some(end) = (off as usize).checked_add(size)
+                && end <= b.size
+            {
+                return Ok(b.phy_addr + off);
+            }
+        }
+        Err(Error::Ax8860(format!(
+            "unknown CMM span {vir_ptr:#x}+{size}"
+        )))
     }
 
     /// Physical address of a buffer from `Device::alloc`.

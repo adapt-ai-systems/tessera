@@ -408,6 +408,8 @@ struct Engine {
     state_active_zero: bool,
     diag: bool,
     dflash_trace: bool,
+    no_rec_swap: bool,
+    fold_to_state: bool,
     rope: Vec<u8>,
     ple: Option<PleConfig>,
     gguf_file: Option<std::fs::File>,
@@ -453,23 +455,27 @@ impl Engine {
         .flatten()
         {
             self.ctx.zero(ptr, sz)?;
-            let _ = self.ctx.flush_cache(ptr, sz);
+            self.ctx.flush_cache(ptr, sz)?;
         }
         for slot in self.slots.gdn_conv_rows.into_iter().flatten() {
             self.ctx.zero(slot.0, slot.1)?;
-            let _ = self.ctx.flush_cache(slot.0, slot.1);
+            self.ctx.flush_cache(slot.0, slot.1)?;
         }
         if self.dfl_in.len() >= 9 {
             for &idx in &[7usize, 8usize] {
                 let sz = 5 * 2 * 2048 * 128 * 2;
                 let _ = self.ctx.zero(self.dfl_in[idx], sz);
-                let _ = self.ctx.flush_cache(self.dfl_in[idx], sz);
+                self.ctx.flush_cache(self.dfl_in[idx], sz)?;
             }
         }
         Ok(())
     }
 
-    fn commit_verify_state(&mut self, base_pos: i32, accepted: usize) {
+    fn commit_verify_state(
+        &mut self,
+        base_pos: i32,
+        accepted: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         use tessera_gpukit::device::Device;
         let n_acc = accepted.clamp(1, 8);
         let k = n_acc - 1;
@@ -477,10 +483,10 @@ impl Engine {
             (self.slots.gdn_conv_rows[k], self.slots.gdn_conv)
         {
             let len = ssz.min(dsz);
-            let _ = self.ctx.invalidate_cache(src, len);
+            self.ctx.invalidate_cache(src, len)?;
             if let (Some(sm), Some(dm)) = (self.ctx.mapped(src, len), self.ctx.mapped(dst, len)) {
                 unsafe { std::ptr::copy_nonoverlapping(sm.as_ptr(), dm.as_ptr(), len) };
-                let _ = self.ctx.flush_cache(dst, len);
+                self.ctx.flush_cache(dst, len)?;
             }
         }
         if let (Some((src, ssz)), Some((dst, dsz))) =
@@ -489,14 +495,14 @@ impl Engine {
             let stride = dsz;
             let off = k * stride;
             if off + stride <= ssz {
-                let _ = self.ctx.invalidate_cache(src + off as u64, stride);
+                self.ctx.invalidate_cache(src + off as u64, stride)?;
                 if let (Some(sm), Some(dm)) =
                     (self.ctx.mapped(src, ssz), self.ctx.mapped(dst, stride))
                 {
                     unsafe {
                         std::ptr::copy_nonoverlapping(sm.as_ptr().add(off), dm.as_ptr(), stride)
                     };
-                    let _ = self.ctx.flush_cache(dst, stride);
+                    self.ctx.flush_cache(dst, stride)?;
                 }
             }
         }
@@ -505,7 +511,7 @@ impl Engine {
         {
             let slice_bytes = 4 * 128 * 2;
             if ssz >= 8 * 10 * slice_bytes && dsz >= 10 * 4096 * slice_bytes {
-                let _ = self.ctx.invalidate_cache(src, 8 * 10 * slice_bytes);
+                self.ctx.invalidate_cache(src, 8 * 10 * slice_bytes)?;
                 if let (Some(sm), Some(dm)) = (
                     self.ctx.mapped(src, 8 * 10 * slice_bytes),
                     self.ctx.mapped(dst, dsz),
@@ -521,18 +527,43 @@ impl Engine {
                                 let d_off = (layer * 4096 + blk) * slice_bytes;
                                 d[d_off..d_off + slice_bytes]
                                     .copy_from_slice(&s[s_off..s_off + slice_bytes]);
-                                let _ = self.ctx.flush_cache(dst + d_off as u64, slice_bytes);
+                                self.ctx.flush_cache(dst + d_off as u64, slice_bytes)?;
                             }
                         }
                     }
                 }
             }
         }
-        // O(1) zero-copy swap of gdn_rec_in <-> gdn_rec_out (avoids 8.14 MB memcpy/round)
-        if let (Some(in_i), Some(out_i)) = (self.slots.gdn_rec_in_idx, self.slots.gdn_rec_out_idx) {
+        if self.fold_to_state
+            && let (Some((src, ssz)), Some((dst, dsz))) =
+                (self.slots.gdn_state_fold, self.slots.gdn_state)
+        {
+            let len = ssz.min(dsz);
+            self.ctx.invalidate_cache(src, len)?;
+            if let (Some(sm), Some(dm)) = (self.ctx.mapped(src, len), self.ctx.mapped(dst, len)) {
+                unsafe { std::ptr::copy_nonoverlapping(sm.as_ptr(), dm.as_ptr(), len) };
+                self.ctx.flush_cache(dst, len)?;
+            }
+        }
+        if self.no_rec_swap {
+            if let (Some((src, ssz)), Some((dst, dsz))) =
+                (self.slots.gdn_rec_out, self.slots.gdn_rec_in)
+            {
+                let len = ssz.min(dsz);
+                let _ = self.ctx.invalidate_cache(src, len);
+                if let (Some(sm), Some(dm)) = (self.ctx.mapped(src, len), self.ctx.mapped(dst, len))
+                {
+                    unsafe { std::ptr::copy_nonoverlapping(sm.as_ptr(), dm.as_ptr(), len) };
+                    let _ = self.ctx.flush_cache(dst, len);
+                }
+            }
+        } else if let (Some(in_i), Some(out_i)) =
+            (self.slots.gdn_rec_in_idx, self.slots.gdn_rec_out_idx)
+        {
             self.loop_in.swap(in_i, out_i);
             std::mem::swap(&mut self.slots.gdn_rec_in, &mut self.slots.gdn_rec_out);
         }
+        Ok(())
     }
 
     fn write_token_embds(&self, toks: &[u32]) -> Result<(), Box<dyn std::error::Error>> {
@@ -905,7 +936,7 @@ impl Engine {
                 let d_ptr = self.dfl_in[in_i];
                 let s_sz = 5 * 2 * 8 * row_bytes;
                 let d_sz = 5 * 2 * 2048 * row_bytes;
-                let _ = self.ctx.invalidate_cache(s_ptr, s_sz);
+                self.ctx.invalidate_cache(s_ptr, s_sz)?;
                 if let (Some(sm), Some(dm)) =
                     (self.ctx.mapped(s_ptr, s_sz), self.ctx.mapped(d_ptr, d_sz))
                 {
@@ -916,7 +947,7 @@ impl Engine {
                         let d_off = (h * 2048 + win_pos) * row_bytes;
                         dst[d_off..d_off + slice_bytes]
                             .copy_from_slice(&src[s_off..s_off + slice_bytes]);
-                        let _ = self.ctx.flush_cache(d_ptr + d_off as u64, slice_bytes);
+                        self.ctx.flush_cache(d_ptr + d_off as u64, slice_bytes)?;
                     }
                 }
             }
@@ -1347,6 +1378,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut state_active_zero = false;
     let mut diag = false;
     let mut dflash_trace = false;
+    let mut no_rec_swap = false;
+    let mut fold_to_state = false;
     let mut dfl_axmodel =
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dfl_step_fused_mxfp8.axmodel");
     let mut dflash_pack =
@@ -1366,6 +1399,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--state-active-zero" => state_active_zero = true,
             "--diag" => diag = true,
             "--dflash-trace" => dflash_trace = true,
+            "--no-rec-swap" => no_rec_swap = true,
+            "--fold-to-state" => fold_to_state = true,
             "--dfl-axmodel" => {
                 dfl_axmodel = PathBuf::from(args.next().ok_or("missing value for --dfl-axmodel")?)
             }
@@ -1857,6 +1892,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         state_active_zero,
         diag,
         dflash_trace,
+        no_rec_swap,
+        fold_to_state,
         rope,
         ple,
         gguf_file,
@@ -1947,7 +1984,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         history.push(pt);
                         let (_, _) = engine.step(pos, pos + 1, pt, &history)?;
                         if dflash {
-                            engine.commit_verify_state(pos, 1);
+                            engine.commit_verify_state(pos, 1)?;
                             let _ = engine.run_dflash_draft(pos, 1, pt, MASK_TOKEN_ID)?;
                         }
                         pos += 1;
@@ -1993,7 +2030,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let n_acc = accepted.len();
                         let new_anchor = accepted[n_acc - 1];
                         prev_accepted = n_acc;
-                        engine.commit_verify_state(pos, n_acc);
+                        engine.commit_verify_state(pos, n_acc)?;
                         let t_dfl = Instant::now();
                         next_draft =
                             engine.run_dflash_draft(pos, n_acc, new_anchor, MASK_TOKEN_ID)?;

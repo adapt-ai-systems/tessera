@@ -365,6 +365,8 @@ struct StepSlots {
     q_sin: Option<(u64, usize)>,
     gdn_state: Option<(u64, usize)>,
     gdn_state_fold: Option<(u64, usize)>,
+    gdn_state_idx: Option<usize>,
+    gdn_state_fold_idx: Option<usize>,
     gdn_accept: Option<(u64, usize)>,
     gdn_conv: Option<(u64, usize)>,
     ple_state: Option<(u64, usize)>,
@@ -518,29 +520,22 @@ impl Engine {
                         unsafe { std::slice::from_raw_parts(sm.as_ptr(), 8 * 10 * slice_bytes) };
                     let d = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dsz) };
                     for r in 0..n_acc {
-                        let blk = ((base_pos + r as i32).max(0) / 4) as usize;
-                        if blk < 4096 {
-                            for layer in 0..10usize {
-                                let s_off = (r * 10 + layer) * slice_bytes;
-                                let d_off = (layer * 4096 + blk) * slice_bytes;
-                                d[d_off..d_off + slice_bytes]
-                                    .copy_from_slice(&s[s_off..s_off + slice_bytes]);
-                                self.ctx.flush_cache(dst + d_off as u64, slice_bytes)?;
-                            }
+                        let blk = ((base_pos + r as i32).max(0) / 4) as usize % 4096;
+                        for layer in 0..10usize {
+                            let s_off = (r * 10 + layer) * slice_bytes;
+                            let d_off = (layer * 4096 + blk) * slice_bytes;
+                            d[d_off..d_off + slice_bytes]
+                                .copy_from_slice(&s[s_off..s_off + slice_bytes]);
+                            self.ctx.flush_cache(dst + d_off as u64, slice_bytes)?;
                         }
                     }
                 }
             }
         }
-        if let (Some((src, ssz)), Some((dst, dsz))) =
-            (self.slots.gdn_state_fold, self.slots.gdn_state)
-        {
-            let len = ssz.min(dsz);
-            self.ctx.invalidate_cache(src, len)?;
-            if let (Some(sm), Some(dm)) = (self.ctx.mapped(src, len), self.ctx.mapped(dst, len)) {
-                unsafe { std::ptr::copy_nonoverlapping(sm.as_ptr(), dm.as_ptr(), len) };
-                self.ctx.flush_cache(dst, len)?;
-            }
+        // O(1) zero-copy pointer swap of gdn_state <-> gdn_state_fold (avoids 62.9 MB memcpy/round)
+        if let (Some(si), Some(fi)) = (self.slots.gdn_state_idx, self.slots.gdn_state_fold_idx) {
+            self.loop_in.swap(si, fi);
+            std::mem::swap(&mut self.slots.gdn_state, &mut self.slots.gdn_state_fold);
         }
         if let (Some((src, ssz)), Some((dst, dsz))) =
             (self.slots.gdn_rec_out, self.slots.gdn_rec_in)
@@ -1446,6 +1441,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         q_sin: None,
         gdn_state: None,
         gdn_state_fold: None,
+        gdn_state_idx: None,
+        gdn_state_fold_idx: None,
         gdn_accept: None,
         gdn_conv: None,
         ple_state: None,
@@ -1544,8 +1541,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "valid_tokens" => slots.valid_tokens = Some((p, bytes)),
                 "q_cos" => slots.q_cos = Some((p, bytes)),
                 "q_sin" => slots.q_sin = Some((p, bytes)),
-                "gdn_state" => slots.gdn_state = Some((p, bytes)),
-                "gdn_state_fold" => slots.gdn_state_fold = Some((p, bytes)),
+                "gdn_state" => {
+                    slots.gdn_state = Some((p, bytes));
+                    slots.gdn_state_idx = Some(i);
+                }
+                "gdn_state_fold" => {
+                    slots.gdn_state_fold = Some((p, bytes));
+                    slots.gdn_state_fold_idx = Some(i);
+                }
                 "gdn_accept" => slots.gdn_accept = Some((p, bytes)),
                 "gdn_conv" => slots.gdn_conv = Some((p, bytes)),
                 "ple_state" => slots.ple_state = Some((p, bytes)),
@@ -2050,10 +2053,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             hit_eos = true;
                             break;
                         }
-                        if dflash && idx == 0 {
-                            history.push(cur_tok);
-                        } else if dflash {
-                            history.push(next_u);
+                        if dflash {
+                            if idx == 0 {
+                                history.push(cur_tok);
+                            }
+                            if idx + 1 < n_acc {
+                                history.push(next_u);
+                            }
                         }
                         ids.push(next_u);
                         if stream_mode {

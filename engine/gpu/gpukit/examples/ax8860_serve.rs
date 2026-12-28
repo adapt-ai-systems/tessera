@@ -658,7 +658,8 @@ impl Engine {
             self.ctx.flush_cache(ptr, sz)?;
         }
         if let Some((ptr, sz)) = self.slots.kv_length {
-            self.ctx.upload(ptr, &kv_len.to_le_bytes())?;
+            let eff_kv = (pos + q).max(kv_len);
+            self.ctx.upload(ptr, &eff_kv.to_le_bytes())?;
             self.ctx.flush_cache(ptr, sz)?;
         }
         if let Some((ptr, sz)) = self.slots.query_count {

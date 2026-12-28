@@ -18,6 +18,193 @@ const BOS_TOKEN_ID: u32 = 248_044;
 const EOS_TOKEN_ID: u32 = 248_046;
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
+struct GgufReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+impl<'a> GgufReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.buf.len() {
+            return None;
+        }
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Some(s)
+    }
+
+    fn u32_le(&mut self) -> Option<u32> {
+        let b: [u8; 4] = self.take(4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(b))
+    }
+
+    fn u64_le(&mut self) -> Option<u64> {
+        let b: [u8; 8] = self.take(8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(b))
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let len = self.u64_le()? as usize;
+        let bytes = self.take(len)?;
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    fn skip_scalar(&mut self, ty: u32) -> Option<()> {
+        let n = match ty {
+            0 | 1 | 7 => 1,
+            2 | 3 => 2,
+            4..=6 => 4,
+            10..=12 => 8,
+            8 => self.u64_le()? as usize,
+            _ => return None,
+        };
+        self.take(n)?;
+        Some(())
+    }
+
+    fn skip_value(&mut self, ty: u32) -> Option<()> {
+        if ty == 9 {
+            let elem_ty = self.u32_le()?;
+            let count = self.u64_le()? as usize;
+            for _ in 0..count {
+                self.skip_value(elem_ty)?;
+            }
+            Some(())
+        } else {
+            self.skip_scalar(ty)
+        }
+    }
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+struct Vocab {
+    tokens: Vec<String>,
+    to_id: std::collections::HashMap<String, u32>,
+    max_len: usize,
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+impl Vocab {
+    fn from_gguf(path: &std::path::Path) -> Result<Self, Box<dyn std::error::Error>> {
+        use std::collections::HashMap;
+        use std::fs::File;
+        use std::io::Read;
+
+        let mut file = File::open(path)?;
+        let cap = 16usize * 1024 * 1024;
+        let mut buf = vec![0u8; cap];
+        let mut read = 0usize;
+        while read < cap {
+            let n = file.read(&mut buf[read..])?;
+            if n == 0 {
+                break;
+            }
+            read += n;
+        }
+        buf.truncate(read);
+
+        let mut r = GgufReader::new(&buf);
+        let magic = r.take(4).ok_or("truncated GGUF magic")?;
+        if magic != b"GGUF" {
+            return Err("invalid GGUF magic".into());
+        }
+        let _version = r.u32_le().ok_or("truncated GGUF version")?;
+        let _n_tensors = r.u64_le().ok_or("truncated GGUF tensor count")?;
+        let n_kv = r.u64_le().ok_or("truncated GGUF kv count")?;
+
+        let mut tokens = Vec::new();
+        for _ in 0..n_kv {
+            let key = r.string().ok_or("truncated GGUF key")?;
+            let ty = r.u32_le().ok_or("truncated GGUF type")?;
+            if key == "tokenizer.ggml.tokens" && ty == 9 {
+                let elem_ty = r.u32_le().ok_or("truncated tokens elem_ty")?;
+                let count = r.u64_le().ok_or("truncated tokens count")? as usize;
+                if elem_ty == 8 {
+                    tokens.reserve(count);
+                    for _ in 0..count {
+                        tokens.push(r.string().ok_or("truncated token string")?);
+                    }
+                    break;
+                }
+            }
+            r.skip_value(ty).ok_or("failed skipping GGUF value")?;
+        }
+        let mut to_id = HashMap::with_capacity(tokens.len());
+        let mut max_len = 1usize;
+        for (i, t) in tokens.iter().enumerate() {
+            to_id.entry(t.clone()).or_insert(i as u32);
+            if t.len() <= 64 {
+                max_len = max_len.max(t.len());
+            }
+        }
+        Ok(Self {
+            tokens,
+            to_id,
+            max_len,
+        })
+    }
+
+    fn encode(&self, text: &str) -> Vec<u32> {
+        if self.tokens.is_empty() {
+            return vec![BOS_TOKEN_ID];
+        }
+        let norm = text.replace(' ', "\u{0120}").replace('\n', "\u{010a}");
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        let bytes = norm.as_bytes();
+        while pos < bytes.len() {
+            let max_end = (pos + self.max_len).min(bytes.len());
+            let mut matched = None;
+            let mut end = max_end;
+            while end > pos {
+                if norm.is_char_boundary(end)
+                    && let Some(&id) = self.to_id.get(&norm[pos..end])
+                {
+                    matched = Some((id, end));
+                    break;
+                }
+                end -= 1;
+            }
+            if let Some((id, next)) = matched {
+                out.push(id);
+                pos = next;
+            } else {
+                let mut next = pos + 1;
+                while next < bytes.len() && !norm.is_char_boundary(next) {
+                    next += 1;
+                }
+                pos = next;
+            }
+        }
+        if out.is_empty() {
+            out.push(BOS_TOKEN_ID);
+        }
+        out
+    }
+
+    fn decode_one(&self, id: u32) -> String {
+        let Some(tok) = self.tokens.get(id as usize) else {
+            return String::new();
+        };
+        tok.replace('\u{0120}', " ").replace('\u{010a}', "\n")
+    }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        let mut out = String::new();
+        for &id in ids {
+            out.push_str(&self.decode_one(id));
+        }
+        out
+    }
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
 struct BankEntry {
     file: String,
     offset: u64,
@@ -66,6 +253,7 @@ impl Drop for CmmPool<'_> {
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 struct StepSlots {
     res_in: Option<(u64, usize)>,
+    state_active: Option<(u64, usize)>,
     positions: Option<(u64, usize)>,
     kv_length: Option<(u64, usize)>,
     query_count: Option<(u64, usize)>,
@@ -140,7 +328,6 @@ impl Engine {
         let take = hc_row.len().min(sz);
         self.ctx.upload(ptr, &hc_row[..take])?;
         self.ctx.flush_cache(ptr, sz)?;
-        eprintln!("  [step] embd tok={tok_id} take={take} ok");
         Ok(())
     }
 
@@ -154,7 +341,14 @@ impl Engine {
         self.write_token_embd(tok_id)?;
         let q: i32 = if self.dflash { 8 } else { 1 };
         if pos < 0 || kv_len < 1 {
-            return Err(format!("invalid verify8 state: pos={pos} kv_len={kv_len} q={q}").into());
+            return Err(format!("invalid state: pos={pos} kv_len={kv_len} q={q}").into());
+        }
+        if let Some((ptr, sz)) = self.slots.state_active {
+            let active = if pos > 0 { 1.0f32 } else { 0.0f32 };
+            let bytes = active.to_le_bytes();
+            let take = bytes.len().min(sz);
+            self.ctx.upload(ptr, &bytes[..take])?;
+            self.ctx.flush_cache(ptr, sz)?;
         }
         if let Some((ptr, sz)) = self.slots.kv_length {
             self.ctx.upload(ptr, &kv_len.to_le_bytes())?;
@@ -215,21 +409,15 @@ impl Engine {
         use tessera_gpukit::device::Device;
 
         self.write_step_state(pos, kv_len, tok_id)?;
-        eprintln!("  [step] pos={pos} kv_len={kv_len} state ok, launching loop");
         let t0 = Instant::now();
         self.ctx
             .run_sync(&self.loop_model, &self.loop_in, &self.loop_out)?;
-        eprintln!(
-            "  [step] loop ok ({:.1}ms), launching head",
-            t0.elapsed().as_secs_f64() * 1e3
-        );
         self.ctx
             .run_sync(&self.head_model, &self.head_in, &self.head_out)?;
         if let Some(ref dfl) = self.dfl_model {
             self.ctx.run_sync(dfl, &self.dfl_in, &self.dfl_out)?;
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
-        eprintln!("  [step] head ok ({elapsed_ms:.1}ms)");
 
         let mut argmax = 0i32;
         if let Some(&out0) = self.head_out.first() {
@@ -256,23 +444,6 @@ impl Engine {
         }
         Ok((elapsed_ms, argmax))
     }
-}
-
-#[cfg(all(feature = "ax8860", target_os = "linux"))]
-fn tokenize_basic(text: &str) -> Vec<u32> {
-    let mut tokens = Vec::new();
-    for word in text.split_whitespace() {
-        let mut h = 2166136261u32;
-        for b in word.bytes() {
-            h ^= u32::from(b);
-            h = h.wrapping_mul(16777619);
-        }
-        tokens.push((h % 248_000) + 1);
-    }
-    if tokens.is_empty() {
-        tokens.push(BOS_TOKEN_ID);
-    }
-    tokens
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
@@ -423,6 +594,20 @@ fn write_http(
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
+fn extract_prompt(req: &serde_json::Value) -> String {
+    if let Some(arr) = req.get("messages").and_then(|v| v.as_array())
+        && let Some(last) = arr.last()
+        && let Some(s) = last.get("content").and_then(|v| v.as_str())
+    {
+        return s.to_string();
+    }
+    req.get("prompt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::HashMap;
     use std::env;
@@ -473,13 +658,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Vec::new()
     };
     let gguf_path = gguf_arg.exists().then_some(gguf_arg);
+    let vocab = if let Some(ref p) = gguf_path {
+        Vocab::from_gguf(p)?
+    } else {
+        Vocab {
+            tokens: Vec::new(),
+            to_id: HashMap::new(),
+            max_len: 1,
+        }
+    };
     let has_gguf = gguf_path.is_some();
+    let vocab_size = vocab.tokens.len();
 
     let ctx_ref: &'static Context = Box::leak(Box::new(Context::new(0)?));
     let mut pool = CmmPool::new(ctx_ref);
     let mut shared: HashMap<String, u64> = HashMap::new();
     let mut slots = StepSlots {
         res_in: None,
+        state_active: None,
         positions: None,
         kv_length: None,
         query_count: None,
@@ -522,9 +718,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             let p = pool.alloc_cached(bytes)?;
             ctx_ref.zero(p, bytes)?;
+            if name == "pages" {
+                let n = (bytes / 4).min(4096);
+                let mut pg = Vec::with_capacity(n * 4);
+                for idx in 0..n {
+                    pg.extend_from_slice(&(idx as i32).to_le_bytes());
+                }
+                ctx_ref.upload(p, &pg)?;
+            }
             ctx_ref.flush_cache(p, bytes)?;
             match name {
                 "res_in" => slots.res_in = Some((p, bytes)),
+                "state_active" => slots.state_active = Some((p, bytes)),
                 "positions" => slots.positions = Some((p, bytes)),
                 "kv_length" => slots.kv_length = Some((p, bytes)),
                 "query_count" => slots.query_count = Some((p, bytes)),
@@ -667,7 +872,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&bind_addr)?;
     eprintln!(
-        "ax8860_serve ready on http://{bind_addr} mode={mode} rope_bytes={rope_bytes} gguf_embd={has_gguf} load={:.2}s",
+        "ax8860_serve ready on http://{bind_addr} mode={mode} vocab={vocab_size} rope_bytes={rope_bytes} gguf_embd={has_gguf} load={:.2}s",
         t_load.elapsed().as_secs_f64()
     );
 
@@ -686,7 +891,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match (method.as_str(), path.as_str()) {
             ("GET", "/health") => {
                 let resp = format!(
-                    "{{\"status\":\"ok\",\"backend\":\"ax8860\",\"model\":\"qwen4-35b-a3b-nvfp4\",\"mode\":\"{mode}\",\"rope_bytes\":{rope_bytes},\"gguf_embd\":{has_gguf}}}"
+                    "{{\"status\":\"ok\",\"backend\":\"ax8860\",\"model\":\"qwen4-35b-a3b-nvfp4\",\"mode\":\"{mode}\",\"vocab\":{vocab_size},\"rope_bytes\":{rope_bytes},\"gguf_embd\":{has_gguf}}}"
                 );
                 let _ = write_http(&mut stream, "200 OK", "application/json", &resp);
             }
@@ -707,7 +912,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .or_else(|| req.get("prompt"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let tokens = tokenize_basic(text);
+                let tokens = vocab.encode(text);
                 let resp = serde_json::json!({ "tokens": tokens }).to_string();
                 let _ = write_http(&mut stream, "200 OK", "application/json", &resp);
             }
@@ -719,17 +924,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or(16)
                     .max(1) as usize;
                 let stream_mode = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-                let mut total_ms = 0.0f64;
-                let mut ids = Vec::with_capacity(max_tokens);
+                let prompt_text = extract_prompt(&req);
+                let prompt_ids = vocab.encode(&prompt_text);
+                let mut pos = 0i32;
                 let mut cur_tok = BOS_TOKEN_ID;
                 let step_inc = if dflash { 8i32 } else { 1i32 };
-                for step_i in 0..max_tokens {
-                    let pos = (step_i as i32) * step_inc;
+
+                if !dflash && prompt_ids.len() > 1 {
+                    for &pt in &prompt_ids[..prompt_ids.len() - 1] {
+                        let (_, _) = engine.step(pos, pos + 1, pt)?;
+                        pos += 1;
+                    }
+                    cur_tok = *prompt_ids.last().unwrap_or(&BOS_TOKEN_ID);
+                } else if let Some(&first) = prompt_ids.first() {
+                    cur_tok = first;
+                }
+
+                let mut total_ms = 0.0f64;
+                let mut ids = Vec::with_capacity(max_tokens);
+                for _ in 0..max_tokens {
                     let (ms, next_id) = engine.step(pos, pos + 1, cur_tok)?;
                     total_ms += ms;
                     let next_u = next_id.max(0) as u32;
                     ids.push(next_u);
                     cur_tok = next_u;
+                    pos += step_inc;
                     if next_u == EOS_TOKEN_ID {
                         break;
                     }
@@ -741,17 +960,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 tok_total += n_gen as u64;
                 last_round_ms = round_ms;
                 last_tps = tps;
-                let text = format!(
-                    "ax8860:{mode}:tokens={n_gen}:last_id={}",
-                    ids.last().copied().unwrap_or(0)
-                );
+                let text = if vocab_size > 0 {
+                    vocab.decode(&ids)
+                } else {
+                    format!(
+                        "ax8860:{mode}:tokens={n_gen}:last_id={}",
+                        ids.last().copied().unwrap_or(0)
+                    )
+                };
                 if stream_mode {
                     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                     let _ = stream.write_all(hdr.as_bytes());
-                    let chunk = format!(
-                        "data: {{\"id\":\"chatcmpl-ax8860\",\"object\":\"chat.completion.chunk\",\"model\":\"qwen4-35b-a3b-nvfp4\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":\"stop\"}}],\"timings\":{{\"predicted_n\":{n_gen},\"predicted_ms\":{total_ms:.2},\"predicted_per_second\":{tps:.2},\"round_ms\":{round_ms:.2}}}}}\n\ndata: [DONE]\n\n"
-                    );
-                    let _ = stream.write_all(chunk.as_bytes());
+                    let chunk = serde_json::json!({
+                        "id": "chatcmpl-ax8860",
+                        "object": "chat.completion.chunk",
+                        "model": "qwen4-35b-a3b-nvfp4",
+                        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}],
+                        "timings": {"predicted_n": n_gen, "predicted_ms": total_ms, "predicted_per_second": tps, "round_ms": round_ms}
+                    })
+                    .to_string();
+                    let _ =
+                        stream.write_all(format!("data: {chunk}\n\ndata: [DONE]\n\n").as_bytes());
                     let _ = stream.flush();
                 } else {
                     let resp = serde_json::json!({
@@ -760,7 +989,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         "model": "qwen4-35b-a3b-nvfp4",
                         "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
                         "token_ids": ids,
-                        "usage": {"prompt_tokens": 0, "completion_tokens": n_gen, "total_tokens": n_gen},
+                        "usage": {"prompt_tokens": prompt_ids.len(), "completion_tokens": n_gen, "total_tokens": prompt_ids.len() + n_gen},
                         "timings": {"predicted_n": n_gen, "predicted_ms": total_ms, "predicted_per_second": tps, "round_ms": round_ms}
                     })
                     .to_string();

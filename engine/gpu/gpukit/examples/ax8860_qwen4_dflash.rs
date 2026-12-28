@@ -299,14 +299,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let (banks, by_name) = (pack.entries, pack.by_name);
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(kroot.join("manifest.json"))?)?;
-        let head_names: Vec<String> = manifest["kernels"]["ver_head"]["in"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v["name"].as_str().map(ToString::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let head_names: Vec<String> = if head_model.inputs().len() == 15 {
+            [
+                "res_in",
+                "mixed",
+                "final_hc_norm",
+                "final_hc_down",
+                "final_hc_down_scale",
+                "final_hc_up",
+                "final_hc_up_scale",
+                "lm_head",
+                "lm_head_scale",
+                "b_proj",
+                "b_proj_scale",
+                "w_scr",
+                "w_scr_scale",
+                "w_scr_scale2",
+                "perm_table",
+            ]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+        } else {
+            manifest["kernels"]["ver_head"]["in"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v["name"].as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
 
         let mut shared_banks: HashMap<String, u64> = HashMap::new();
         let mut loop_model_opt = None;

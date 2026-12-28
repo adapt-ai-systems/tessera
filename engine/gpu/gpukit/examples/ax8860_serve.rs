@@ -1,6 +1,23 @@
 //! Pure-Rust OpenAI-compatible HTTP server backed by AX8860P Qwen4-35B.
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
+const TOKEN_EMBD_OFFSET: u64 = 39_891_066_880;
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+const TOKEN_EMBD_ROW_BYTES: u64 = 4096;
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+const TOKEN_EMBD_VOCAB: u64 = 248_320;
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+const ROPE_POSITIONS: usize = 32_768;
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+const ROPE_ROW_F32_BYTES: usize = 128;
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+const ROPE_HALF_BYTES: usize = ROPE_POSITIONS * ROPE_ROW_F32_BYTES;
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+const BOS_TOKEN_ID: u32 = 248_044;
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+const EOS_TOKEN_ID: u32 = 248_046;
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
 struct BankEntry {
     file: String,
     offset: u64,
@@ -48,6 +65,7 @@ impl Drop for CmmPool<'_> {
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 struct StepSlots {
+    res_in: Option<(u64, usize)>,
     positions: Option<(u64, usize)>,
     kv_length: Option<(u64, usize)>,
     query_count: Option<(u64, usize)>,
@@ -56,10 +74,25 @@ struct StepSlots {
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
+fn f32_row_to_bf16_bytes(src: &[u8]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for (i, chunk) in src.as_chunks::<4>().0.iter().take(32).enumerate() {
+        let bits = u32::from_le_bytes(*chunk);
+        let lsb = (bits >> 16) & 1;
+        let bf16 = (bits.wrapping_add(0x7fff + lsb) >> 16) as u16;
+        let bytes = bf16.to_le_bytes();
+        out[2 * i] = bytes[0];
+        out[2 * i + 1] = bytes[1];
+    }
+    out
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
 struct Engine {
     ctx: tessera_gpukit::ax8860::Context,
     dflash: bool,
     rope: Vec<u8>,
+    gguf_path: Option<std::path::PathBuf>,
     slots: StepSlots,
     loop_model: tessera_gpukit::ax8860::Kernel,
     loop_in: Vec<u64>,
@@ -75,8 +108,48 @@ struct Engine {
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 impl Engine {
-    fn write_step_state(&self, pos: i32, kv_len: i32) -> Result<(), Box<dyn std::error::Error>> {
+    fn write_token_embd(&self, tok_id: u32) -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs::File;
+        use std::io::{Read, Seek, SeekFrom};
         use tessera_gpukit::device::Device;
+
+        let Some(ref path) = self.gguf_path else {
+            return Ok(());
+        };
+        let Some((ptr, sz)) = self.slots.res_in else {
+            return Ok(());
+        };
+        let clamped = u64::from(tok_id).min(TOKEN_EMBD_VOCAB - 1);
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(
+            TOKEN_EMBD_OFFSET + clamped * TOKEN_EMBD_ROW_BYTES,
+        ))?;
+        let mut bf16_row = [0u8; TOKEN_EMBD_ROW_BYTES as usize];
+        file.read_exact(&mut bf16_row)?;
+
+        let mut hc_row = vec![0u8; 4 * 2048 * 4];
+        for (i, pair) in bf16_row.as_chunks::<2>().0.iter().enumerate() {
+            let f_bits = (u16::from_le_bytes(*pair) as u32) << 16;
+            let fb = f_bits.to_le_bytes();
+            for branch in 0..4usize {
+                let off = (branch * 2048 + i) * 4;
+                hc_row[off..off + 4].copy_from_slice(&fb);
+            }
+        }
+        let take = hc_row.len().min(sz);
+        self.ctx.upload(ptr, &hc_row[..take])?;
+        self.ctx.flush_cache(ptr, sz)?;
+        Ok(())
+    }
+
+    fn write_step_state(
+        &self,
+        pos: i32,
+        kv_len: i32,
+        tok_id: u32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tessera_gpukit::device::Device;
+        self.write_token_embd(tok_id)?;
         let q: i32 = if self.dflash { 8 } else { 1 };
         if let Some((ptr, sz)) = self.slots.kv_length {
             self.ctx.upload(ptr, &kv_len.to_le_bytes())?;
@@ -95,27 +168,34 @@ impl Engine {
             self.ctx.upload(ptr, &bytes[..take])?;
             self.ctx.flush_cache(ptr, sz)?;
         }
-        if !self.rope.is_empty() {
-            let half = self.rope.len() / 2;
+        if self.rope.len() >= 2 * ROPE_HALF_BYTES {
+            let row = (pos.max(0) as usize) % ROPE_POSITIONS;
+            let c_off = row * ROPE_ROW_F32_BYTES;
+            let s_off = ROPE_HALF_BYTES + c_off;
             if let Some((ptr, sz)) = self.slots.q_cos {
-                let take = sz.min(half);
-                self.ctx.upload(ptr, &self.rope[..take])?;
+                let bf16 = f32_row_to_bf16_bytes(&self.rope[c_off..c_off + ROPE_ROW_F32_BYTES]);
+                self.ctx.upload(ptr, &bf16[..sz.min(64)])?;
                 self.ctx.flush_cache(ptr, sz)?;
             }
             if let Some((ptr, sz)) = self.slots.q_sin {
-                let take = sz.min(half);
-                self.ctx.upload(ptr, &self.rope[half..half + take])?;
+                let bf16 = f32_row_to_bf16_bytes(&self.rope[s_off..s_off + ROPE_ROW_F32_BYTES]);
+                self.ctx.upload(ptr, &bf16[..sz.min(64)])?;
                 self.ctx.flush_cache(ptr, sz)?;
             }
         }
         Ok(())
     }
 
-    fn step(&self, pos: i32, kv_len: i32) -> Result<(f64, i32), Box<dyn std::error::Error>> {
+    fn step(
+        &self,
+        pos: i32,
+        kv_len: i32,
+        tok_id: u32,
+    ) -> Result<(f64, i32), Box<dyn std::error::Error>> {
         use std::time::Instant;
         use tessera_gpukit::device::Device;
 
-        self.write_step_state(pos, kv_len)?;
+        self.write_step_state(pos, kv_len, tok_id)?;
         let t0 = Instant::now();
         self.ctx
             .run_sync(&self.loop_model, &self.loop_in, &self.loop_out)?;
@@ -165,7 +245,7 @@ fn tokenize_basic(text: &str) -> Vec<u32> {
         tokens.push((h % 248_000) + 1);
     }
     if tokens.is_empty() {
-        tokens.push(1);
+        tokens.push(BOS_TOKEN_ID);
     }
     tokens
 }
@@ -332,6 +412,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut host = "127.0.0.1".to_string();
     let mut port = 18190u16;
     let mut kdir = PathBuf::from("/mnt/models/release_35b_v2_1228/kdir");
+    let mut gguf_arg = PathBuf::from("/mnt/models/deploy_1223/35b/1m/Qwen4-35B-A3B-NVFP4.gguf");
     let mut dflash = false;
     let mut dfl_axmodel =
         PathBuf::from("/mnt/models/deploy_1223/35b/1m/heads/dfl_step_fused_2stage.axmodel");
@@ -344,6 +425,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--host" => host = args.next().ok_or("missing value for --host")?,
             "--port" => port = args.next().ok_or("missing value for --port")?.parse()?,
             "--kdir" => kdir = PathBuf::from(args.next().ok_or("missing value for --kdir")?),
+            "--gguf" => gguf_arg = PathBuf::from(args.next().ok_or("missing value for --gguf")?),
             "--dflash" => dflash = true,
             "--dfl-axmodel" => {
                 dfl_axmodel = PathBuf::from(args.next().ok_or("missing value for --dfl-axmodel")?)
@@ -365,10 +447,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Vec::new()
     };
+    let gguf_path = gguf_arg.exists().then_some(gguf_arg);
+    let has_gguf = gguf_path.is_some();
+
     let ctx_ref: &'static Context = Box::leak(Box::new(Context::new(0)?));
     let mut pool = CmmPool::new(ctx_ref);
     let mut shared: HashMap<String, u64> = HashMap::new();
     let mut slots = StepSlots {
+        res_in: None,
         positions: None,
         kv_length: None,
         query_count: None,
@@ -412,6 +498,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             ctx_ref.zero(p, bytes)?;
             ctx_ref.flush_cache(p, bytes)?;
             match name {
+                "res_in" => slots.res_in = Some((p, bytes)),
                 "positions" => slots.positions = Some((p, bytes)),
                 "kv_length" => slots.kv_length = Some((p, bytes)),
                 "query_count" | "valid_tokens" => slots.query_count = Some((p, bytes)),
@@ -535,6 +622,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ctx: ctx_ref.clone(),
         dflash,
         rope,
+        gguf_path,
         slots,
         loop_model,
         loop_in,
@@ -552,7 +640,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&bind_addr)?;
     eprintln!(
-        "ax8860_serve ready on http://{bind_addr} mode={mode} rope_bytes={rope_bytes} load={:.2}s",
+        "ax8860_serve ready on http://{bind_addr} mode={mode} rope_bytes={rope_bytes} gguf_embd={has_gguf} load={:.2}s",
         t_load.elapsed().as_secs_f64()
     );
 
@@ -571,7 +659,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match (method.as_str(), path.as_str()) {
             ("GET", "/health") => {
                 let resp = format!(
-                    "{{\"status\":\"ok\",\"backend\":\"ax8860\",\"model\":\"qwen4-35b-a3b-nvfp4\",\"mode\":\"{mode}\",\"rope_bytes\":{rope_bytes}}}"
+                    "{{\"status\":\"ok\",\"backend\":\"ax8860\",\"model\":\"qwen4-35b-a3b-nvfp4\",\"mode\":\"{mode}\",\"rope_bytes\":{rope_bytes},\"gguf_embd\":{has_gguf}}}"
                 );
                 let _ = write_http(&mut stream, "200 OK", "application/json", &resp);
             }
@@ -606,35 +694,49 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let stream_mode = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
                 let mut total_ms = 0.0f64;
                 let mut ids = Vec::with_capacity(max_tokens);
+                let mut cur_tok = BOS_TOKEN_ID;
                 let step_inc = if dflash { 8i32 } else { 1i32 };
                 for step_i in 0..max_tokens {
                     let pos = (step_i as i32) * step_inc;
-                    let (ms, tok_id) = engine.step(pos, pos + step_inc)?;
+                    let (ms, next_id) = engine.step(pos, pos + step_inc, cur_tok)?;
                     total_ms += ms;
-                    ids.push(tok_id);
+                    let next_u = next_id.max(0) as u32;
+                    ids.push(next_u);
+                    cur_tok = next_u;
+                    if next_u == EOS_TOKEN_ID {
+                        break;
+                    }
                 }
-                let round_ms = total_ms / (max_tokens as f64);
-                let tps = (max_tokens as f64) * 1e3 / total_ms.max(0.001);
+                let n_gen = ids.len().max(1);
+                let round_ms = total_ms / (n_gen as f64);
+                let tps = (n_gen as f64) * 1e3 / total_ms.max(0.001);
                 req_total += 1;
-                tok_total += max_tokens as u64;
+                tok_total += n_gen as u64;
                 last_round_ms = round_ms;
                 last_tps = tps;
                 let text = format!(
-                    "ax8860:{mode}:tokens={max_tokens}:last_id={}",
+                    "ax8860:{mode}:tokens={n_gen}:last_id={}",
                     ids.last().copied().unwrap_or(0)
                 );
                 if stream_mode {
                     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                     let _ = stream.write_all(hdr.as_bytes());
                     let chunk = format!(
-                        "data: {{\"id\":\"chatcmpl-ax8860\",\"object\":\"chat.completion.chunk\",\"model\":\"qwen4-35b-a3b-nvfp4\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":\"stop\"}}],\"timings\":{{\"predicted_n\":{max_tokens},\"predicted_ms\":{total_ms:.2},\"predicted_per_second\":{tps:.2},\"round_ms\":{round_ms:.2}}}}}\n\ndata: [DONE]\n\n"
+                        "data: {{\"id\":\"chatcmpl-ax8860\",\"object\":\"chat.completion.chunk\",\"model\":\"qwen4-35b-a3b-nvfp4\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":\"stop\"}}],\"timings\":{{\"predicted_n\":{n_gen},\"predicted_ms\":{total_ms:.2},\"predicted_per_second\":{tps:.2},\"round_ms\":{round_ms:.2}}}}}\n\ndata: [DONE]\n\n"
                     );
                     let _ = stream.write_all(chunk.as_bytes());
                     let _ = stream.flush();
                 } else {
-                    let resp = format!(
-                        "{{\"id\":\"chatcmpl-ax8860\",\"object\":\"chat.completion\",\"model\":\"qwen4-35b-a3b-nvfp4\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{text}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":0,\"completion_tokens\":{max_tokens},\"total_tokens\":{max_tokens}}},\"timings\":{{\"predicted_n\":{max_tokens},\"predicted_ms\":{total_ms:.2},\"predicted_per_second\":{tps:.2},\"round_ms\":{round_ms:.2}}}}}"
-                    );
+                    let resp = serde_json::json!({
+                        "id": "chatcmpl-ax8860",
+                        "object": "chat.completion",
+                        "model": "qwen4-35b-a3b-nvfp4",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                        "token_ids": ids,
+                        "usage": {"prompt_tokens": 0, "completion_tokens": n_gen, "total_tokens": n_gen},
+                        "timings": {"predicted_n": n_gen, "predicted_ms": total_ms, "predicted_per_second": tps, "round_ms": round_ms}
+                    })
+                    .to_string();
                     let _ = write_http(&mut stream, "200 OK", "application/json", &resp);
                 }
             }

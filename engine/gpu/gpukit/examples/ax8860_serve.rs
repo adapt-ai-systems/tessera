@@ -1169,7 +1169,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dfl_out = Vec::new();
     if dflash {
         let pack_dir = dflash_pack.parent().unwrap_or(kdir.as_path());
-        let pack_entries: Vec<BankEntry> = if dflash_pack.exists() {
+        let pack_entries: Vec<(String, BankEntry)> = if dflash_pack.exists() {
             let val: serde_json::Value = serde_json::from_slice(&fs::read(&dflash_pack)?)?;
             let def_file = val
                 .get("file")
@@ -1181,7 +1181,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .or_else(|| val.get("tensors"))
                 .and_then(|v| v.as_object())
             {
-                for e in obj.values() {
+                for (name, e) in obj {
                     let file = e
                         .get("file")
                         .and_then(|v| v.as_str())
@@ -1199,11 +1199,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
                     if bytes > 0 {
-                        out.push(BankEntry {
-                            file,
-                            offset,
-                            bytes,
-                        });
+                        out.push((
+                            name.clone(),
+                            BankEntry {
+                                file,
+                                offset,
+                                bytes,
+                            },
+                        ));
                     }
                 }
             }
@@ -1221,10 +1224,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let match_idx = pack_entries
                 .iter()
                 .enumerate()
-                .find(|(idx, e)| !used[*idx] && e.bytes as usize == bytes)
+                .find(|(idx, (_, e))| !used[*idx] && e.bytes as usize == bytes)
                 .map(|(idx, _)| idx);
             if let Some(idx) = match_idx {
-                let e = &pack_entries[idx];
+                let (_, e) = &pack_entries[idx];
                 let fpath = pack_dir.join(&e.file);
                 if fpath.exists() {
                     let p = pool.alloc_cached(bytes)?;
@@ -1251,6 +1254,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             pack_entries.len(),
             dm.inputs().len()
         );
+        for (idx, (name, e)) in pack_entries.iter().enumerate() {
+            if !used[idx] {
+                eprintln!(
+                    "  [init] dflash_pack unbound: {name} file={} bytes={}",
+                    e.file, e.bytes
+                );
+            }
+        }
         for spec in dm.outputs() {
             let bytes = spec.bytes.max(64) as usize;
             let ptr = pool.alloc_cached(bytes)?;
@@ -1346,7 +1357,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let step_inc = if dflash { 8i32 } else { 1i32 };
                 let mut history: Vec<u32> = Vec::with_capacity(prompt_ids.len() + max_tokens);
 
-                if !dflash && prompt_ids.len() > 1 {
+                if prompt_ids.len() > 1 {
                     for &pt in &prompt_ids[..prompt_ids.len() - 1] {
                         history.push(pt);
                         let (_, _) = engine.step(pos, pos + 1, pt, &history)?;
@@ -1367,6 +1378,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut ids = Vec::with_capacity(max_tokens);
                 const MASK_TOKEN_ID: u32 = 248_077;
                 let mut hit_eos = false;
+                let mut round_idx = 0usize;
                 while ids.len() < max_tokens && !hit_eos {
                     let (ms, accepted_toks) = if dflash {
                         let mut draft = [MASK_TOKEN_ID; 8];
@@ -1386,6 +1398,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 break;
                             }
                         }
+                        eprintln!(
+                            "  [dflash] round={round_idx} pos={pos} accepted={}/8 ms={ms:.2}",
+                            accepted.len()
+                        );
+                        round_idx += 1;
                         (ms, accepted)
                     } else {
                         history.push(cur_tok);

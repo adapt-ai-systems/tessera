@@ -1302,6 +1302,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         "object": "chat.completion.chunk",
                         "model": "qwen4-35b-a3b-nvfp4",
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_ids.len(), "completion_tokens": n_gen, "total_tokens": prompt_ids.len() + n_gen},
                         "timings": {"predicted_n": n_gen, "predicted_ms": total_ms, "predicted_per_second": tps, "round_ms": round_ms}
                     })
                     .to_string();

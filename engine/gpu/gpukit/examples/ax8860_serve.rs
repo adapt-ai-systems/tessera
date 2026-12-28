@@ -251,8 +251,111 @@ impl Drop for CmmPool<'_> {
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
+const PLE_OFFSET: u64 = 18_130_579_456;
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+const PLE_ROW_BYTES: u64 = 136;
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+struct PleConfig {
+    heads_per_ngram: usize,
+    row_elems: usize,
+    multipliers: Vec<i64>,
+    offsets: Vec<i64>,
+    vocab_sizes: Vec<i64>,
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+impl PleConfig {
+    fn from_json(path: &std::path::Path) -> Option<Self> {
+        let val: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        let ple = val.get("ple").unwrap_or(&val);
+        let heads_per_ngram = ple
+            .get("heads_per_ngram")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(8) as usize;
+        let row_elems = ple.get("row_elems").and_then(|v| v.as_u64()).unwrap_or(128) as usize;
+        let parse_i64_vec = |key: &str| -> Vec<i64> {
+            ple.get(key)
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
+                .unwrap_or_default()
+        };
+        let multipliers = parse_i64_vec("layer_multipliers");
+        let offsets = parse_i64_vec("head_offsets");
+        let vocab_sizes = parse_i64_vec("head_vocab_sizes");
+        if multipliers.len() < 2 || offsets.is_empty() || offsets.len() != vocab_sizes.len() {
+            return None;
+        }
+        Some(Self {
+            heads_per_ngram,
+            row_elems,
+            multipliers,
+            offsets,
+            vocab_sizes,
+        })
+    }
+
+    fn row_ids(&self, history: &[u32]) -> Vec<u64> {
+        let cur = i64::from(*history.last().unwrap_or(&0));
+        let prev1 = if history.len() >= 2 {
+            i64::from(history[history.len() - 2])
+        } else {
+            0
+        };
+        let prev2 = if history.len() >= 3 {
+            i64::from(history[history.len() - 3])
+        } else {
+            0
+        };
+        let two = cur.wrapping_mul(self.multipliers[0]) ^ prev1.wrapping_mul(self.multipliers[1]);
+        let m2 = self.multipliers.get(2).copied().unwrap_or(0);
+        let three = two ^ prev2.wrapping_mul(m2);
+        let mut out = Vec::with_capacity(self.offsets.len());
+        for (h, (&off, &vsz)) in self.offsets.iter().zip(self.vocab_sizes.iter()).enumerate() {
+            let raw = if h < self.heads_per_ngram { two } else { three } as u64;
+            let idx = (off as u64).wrapping_add(raw % (vsz.max(1) as u64));
+            out.push(idx);
+        }
+        out
+    }
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x03ff) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut e = 1u32;
+        let mut m = mant;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e += 1;
+        }
+        let f_exp = 127 - 15 - (e - 1);
+        return f32::from_bits(sign | (f_exp << 23) | ((m & 0x03ff) << 13));
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
+    }
+    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+fn f32_to_bf16_le(v: f32) -> [u8; 2] {
+    let bits = v.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let bf16 = (bits.wrapping_add(0x7fff + lsb) >> 16) as u16;
+    bf16.to_le_bytes()
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
 struct StepSlots {
     res_in: Option<(u64, usize)>,
+    ple_embd: Option<(u64, usize)>,
     state_active: Option<(u64, usize)>,
     positions: Option<(u64, usize)>,
     kv_length: Option<(u64, usize)>,
@@ -291,6 +394,7 @@ struct Engine {
     dflash: bool,
     state_active_zero: bool,
     rope: Vec<u8>,
+    ple: Option<PleConfig>,
     gguf_path: Option<std::path::PathBuf>,
     slots: StepSlots,
     loop_model: tessera_gpukit::ax8860::Kernel,
@@ -362,14 +466,50 @@ impl Engine {
         Ok(())
     }
 
+    fn write_ple_embd(&self, history: &[u32]) -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs::File;
+        use std::io::{Read, Seek, SeekFrom};
+        use tessera_gpukit::device::Device;
+
+        let (Some(ple), Some(path), Some((ptr, sz))) =
+            (&self.ple, &self.gguf_path, self.slots.ple_embd)
+        else {
+            return Ok(());
+        };
+        let row_ids = ple.row_ids(history);
+        let mut file = File::open(path)?;
+        let mut out = Vec::with_capacity(row_ids.len() * ple.row_elems * 2);
+        let mut row_buf = [0u8; PLE_ROW_BYTES as usize];
+        for rid in row_ids {
+            file.seek(SeekFrom::Start(PLE_OFFSET + rid * PLE_ROW_BYTES))?;
+            file.read_exact(&mut row_buf)?;
+            for block in 0..4usize {
+                let base = block * 34;
+                let scale = f16_to_f32(u16::from_le_bytes([row_buf[base], row_buf[base + 1]]));
+                for &qb in &row_buf[base + 2..base + 34] {
+                    let v = (qb as i8) as f32 * scale;
+                    out.extend_from_slice(&f32_to_bf16_le(v));
+                }
+            }
+        }
+        let take = out.len().min(sz);
+        self.ctx.upload(ptr, &out[..take])?;
+        self.ctx.flush_cache(ptr, sz)?;
+        Ok(())
+    }
+
     fn write_step_state(
         &self,
         pos: i32,
         kv_len: i32,
         tok_id: u32,
+        history: &[u32],
     ) -> Result<(), Box<dyn std::error::Error>> {
         use tessera_gpukit::device::Device;
         self.write_token_embd(tok_id)?;
+        if !self.dflash {
+            self.write_ple_embd(history)?;
+        }
         let q: i32 = if self.dflash { 8 } else { 1 };
         if pos < 0 || kv_len < 1 {
             return Err(format!("invalid state: pos={pos} kv_len={kv_len} q={q}").into());
@@ -448,11 +588,12 @@ impl Engine {
         pos: i32,
         kv_len: i32,
         tok_id: u32,
+        history: &[u32],
     ) -> Result<(f64, i32), Box<dyn std::error::Error>> {
         use std::time::Instant;
         use tessera_gpukit::device::Device;
 
-        self.write_step_state(pos, kv_len, tok_id)?;
+        self.write_step_state(pos, kv_len, tok_id, history)?;
         let t0 = Instant::now();
         self.ctx
             .run_sync(&self.loop_model, &self.loop_in, &self.loop_out)?;
@@ -793,12 +934,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let has_gguf = gguf_path.is_some();
     let vocab_size = vocab.tokens.len();
+    let ple = PleConfig::from_json(&kdir.join("qwen4exp.json"));
+    let has_ple = ple.is_some();
 
     let ctx_ref: &'static Context = Box::leak(Box::new(Context::new(0)?));
     let mut pool = CmmPool::new(ctx_ref);
     let mut shared: HashMap<String, u64> = HashMap::new();
     let mut slots = StepSlots {
         res_in: None,
+        ple_embd: None,
         state_active: None,
         positions: None,
         kv_length: None,
@@ -875,6 +1019,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             ctx_ref.flush_cache(p, bytes)?;
             match name {
                 "res_in" => slots.res_in = Some((p, bytes)),
+                "ple_embd" => slots.ple_embd = Some((p, bytes)),
                 "state_active" => slots.state_active = Some((p, bytes)),
                 "positions" => slots.positions = Some((p, bytes)),
                 "kv_length" => slots.kv_length = Some((p, bytes)),
@@ -1013,6 +1158,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         dflash,
         state_active_zero,
         rope,
+        ple,
         gguf_path,
         slots,
         loop_model,
@@ -1031,7 +1177,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&bind_addr)?;
     eprintln!(
-        "ax8860_serve ready on http://{bind_addr} mode={mode} vocab={vocab_size} rope_bytes={rope_bytes} gguf_embd={has_gguf} load={:.2}s",
+        "ax8860_serve ready on http://{bind_addr} mode={mode} vocab={vocab_size} rope_bytes={rope_bytes} gguf_embd={has_gguf} ple={has_ple} load={:.2}s",
         t_load.elapsed().as_secs_f64()
     );
 
@@ -1089,10 +1235,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut pos = 0i32;
                 let mut cur_tok = BOS_TOKEN_ID;
                 let step_inc = if dflash { 8i32 } else { 1i32 };
+                let mut history: Vec<u32> = Vec::with_capacity(prompt_ids.len() + max_tokens);
 
                 if !dflash && prompt_ids.len() > 1 {
                     for &pt in &prompt_ids[..prompt_ids.len() - 1] {
-                        let (_, _) = engine.step(pos, pos + 1, pt)?;
+                        history.push(pt);
+                        let (_, _) = engine.step(pos, pos + 1, pt, &history)?;
                         pos += 1;
                     }
                     cur_tok = *prompt_ids.last().unwrap_or(&BOS_TOKEN_ID);
@@ -1103,7 +1251,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut total_ms = 0.0f64;
                 let mut ids = Vec::with_capacity(max_tokens);
                 for _ in 0..max_tokens {
-                    let (ms, next_id) = engine.step(pos, pos + 1, cur_tok)?;
+                    history.push(cur_tok);
+                    let (ms, next_id) = engine.step(pos, pos + 1, cur_tok, &history)?;
                     total_ms += ms;
                     let next_u = next_id.max(0) as u32;
                     ids.push(next_u);

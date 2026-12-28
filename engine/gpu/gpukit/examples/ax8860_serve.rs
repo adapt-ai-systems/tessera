@@ -943,6 +943,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dfl_step_fused_mxfp8.axmodel");
     let mut dflash_pack =
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dflash_pack.json");
+    let mut dfl_inject_axmodel =
+        PathBuf::from("/mnt/models/deploy_1223/35b/1m/drafter_pack/dfl_inject256_mxfp8.axmodel");
     let mut ver_head_axmodel: Option<PathBuf> = None;
 
     let mut args = env::args().skip(1);
@@ -960,6 +962,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--dflash-pack" => {
                 dflash_pack = PathBuf::from(args.next().ok_or("missing value for --dflash-pack")?)
+            }
+            "--dfl-inject-axmodel" => {
+                dfl_inject_axmodel = PathBuf::from(
+                    args.next()
+                        .ok_or("missing value for --dfl-inject-axmodel")?,
+                )
             }
             "--ver-head-axmodel" => {
                 ver_head_axmodel = Some(PathBuf::from(
@@ -1237,17 +1245,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         drop(db);
         for spec in dm.inputs() {
             let bytes = spec.bytes.max(64) as usize;
+            let raw_bytes = spec.bytes as usize;
             let match_idx = pack_entries
                 .iter()
                 .enumerate()
-                .find(|(idx, (_, e))| !used[*idx] && e.bytes as usize == bytes)
+                .find(|(idx, (_, e))| !used[*idx] && e.bytes as usize == raw_bytes)
                 .map(|(idx, _)| idx);
             if let Some(idx) = match_idx {
                 let (_, e) = &pack_entries[idx];
                 let fpath = pack_dir.join(&e.file);
                 if fpath.exists() {
                     let p = pool.alloc_cached(bytes)?;
-                    stream_bank(ctx_ref, &fpath, e.offset, bytes, p)?;
+                    if raw_bytes < bytes {
+                        ctx_ref.zero(p, bytes)?;
+                    }
+                    stream_bank(ctx_ref, &fpath, e.offset, raw_bytes, p)?;
+                    if raw_bytes < bytes {
+                        ctx_ref.flush_cache(p, bytes)?;
+                    }
                     used[idx] = true;
                     bound += 1;
                     dfl_in.push(p);
@@ -1286,6 +1301,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             dfl_out.push(ptr);
         }
         dfl_model = Some(dm);
+        if dfl_inject_axmodel.exists() {
+            let ib = fs::read(&dfl_inject_axmodel)?;
+            let im = ctx_ref.load_axmodel(&ib)?;
+            drop(ib);
+            eprintln!(
+                "  [init] dfl_inject={} inputs={} outputs={}",
+                dfl_inject_axmodel.display(),
+                im.inputs().len(),
+                im.outputs().len()
+            );
+            for (i, sp) in im.inputs().iter().enumerate() {
+                eprintln!(
+                    "    [inject in {i:02}] bytes={} shape={:?}",
+                    sp.bytes, sp.shape
+                );
+            }
+            for (i, sp) in im.outputs().iter().enumerate() {
+                eprintln!(
+                    "    [inject out {i:02}] bytes={} shape={:?}",
+                    sp.bytes, sp.shape
+                );
+            }
+        }
     }
 
     let rope_bytes = rope.len();

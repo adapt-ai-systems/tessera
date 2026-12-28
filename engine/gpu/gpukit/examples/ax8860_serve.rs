@@ -718,7 +718,127 @@ impl Engine {
         self.ctx
             .run_sync(&self.head_model, &self.head_in, &self.head_out)?;
         if let Some(ref dfl) = self.dfl_model {
+            if self.dfl_in.len() >= 9 {
+                // [00] feats: transpose feat_rows_out [5, 8, 2048] bf16 -> [8, 10240] bf16
+                if let Some((fp, fsz)) = self.slots.feat_rows_out {
+                    let _ = self.ctx.invalidate_cache(fp, fsz);
+                    let dst_ptr = self.dfl_in[0];
+                    let dst_sz = 8 * 10240 * 2;
+                    if fsz >= dst_sz
+                        && let (Some(sm), Some(dm)) = (
+                            self.ctx.mapped(fp, dst_sz),
+                            self.ctx.mapped(dst_ptr, dst_sz),
+                        )
+                    {
+                        let src = unsafe { std::slice::from_raw_parts(sm.as_ptr(), dst_sz) };
+                        let dst = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dst_sz) };
+                        let row_bytes = 2048 * 2;
+                        for l in 0..5usize {
+                            for r in 0..8usize {
+                                let s_off = (l * 8 + r) * row_bytes;
+                                let d_off = (r * 5 + l) * row_bytes;
+                                dst[d_off..d_off + row_bytes]
+                                    .copy_from_slice(&src[s_off..s_off + row_bytes]);
+                            }
+                        }
+                        let _ = self.ctx.flush_cache(dst_ptr, dst_sz);
+                    }
+                }
+                // [01] emb: BF16 embeddings for [anchor_tok, MASK x 7]
+                if let Some(ref file) = self.gguf_file {
+                    use std::os::unix::fs::FileExt;
+                    let dst_ptr = self.dfl_in[1];
+                    let dst_sz = 8 * 2048 * 2;
+                    if let Some(dm) = self.ctx.mapped(dst_ptr, dst_sz) {
+                        let dst = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dst_sz) };
+                        let anchor = *toks.first().unwrap_or(&0);
+                        let mut draft_emb = [248_077u32; 8];
+                        draft_emb[0] = anchor;
+                        for (r, &tid) in draft_emb.iter().enumerate() {
+                            let clamped = u64::from(tid).min(TOKEN_EMBD_VOCAB - 1);
+                            let off = r * (TOKEN_EMBD_ROW_BYTES as usize);
+                            let _ = file.read_exact_at(
+                                &mut dst[off..off + TOKEN_EMBD_ROW_BYTES as usize],
+                                TOKEN_EMBD_OFFSET + clamped * TOKEN_EMBD_ROW_BYTES,
+                            );
+                        }
+                        let _ = self.ctx.flush_cache(dst_ptr, dst_sz);
+                    }
+                }
+                // [02] bias: [8, 2064] f32 (2048 window + 8 inj + 8 blk)
+                {
+                    let dst_ptr = self.dfl_in[2];
+                    let dst_sz = 8 * 2064 * 4;
+                    if let Some(dm) = self.ctx.mapped(dst_ptr, dst_sz) {
+                        let dst = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dst_sz) };
+                        let neg = (-1.0e4f32).to_le_bytes();
+                        let zero = 0.0f32.to_le_bytes();
+                        let win_valid = (pos.max(0) as usize).min(2048);
+                        for r in 0..8usize {
+                            for c in 0..2064usize {
+                                let valid = c < win_valid || (2048..2056).contains(&c) || c >= 2056;
+                                let off = (r * 2064 + c) * 4;
+                                dst[off..off + 4].copy_from_slice(if valid { &zero } else { &neg });
+                            }
+                        }
+                        let _ = self.ctx.flush_cache(dst_ptr, dst_sz);
+                    }
+                }
+                // [03..06] cos_inj, sin_inj, cos_blk, sin_blk: [8, 64] f32
+                if self.rope.len() >= 2 * ROPE_HALF_BYTES {
+                    for (slot, (base_pos, is_sin)) in [
+                        (3usize, (pos, false)),
+                        (4usize, (pos, true)),
+                        (5usize, (pos + 1, false)),
+                        (6usize, (pos + 1, true)),
+                    ] {
+                        let dst_ptr = self.dfl_in[slot];
+                        let dst_sz = 8 * 64 * 4;
+                        if let Some(dm) = self.ctx.mapped(dst_ptr, dst_sz) {
+                            let dst =
+                                unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dst_sz) };
+                            for r in 0..8usize {
+                                let row = ((base_pos + r as i32).max(0) as usize) % ROPE_POSITIONS;
+                                let r_off = if is_sin { ROPE_HALF_BYTES } else { 0 }
+                                    + row * ROPE_ROW_F32_BYTES;
+                                let src = &self.rope[r_off..r_off + ROPE_ROW_F32_BYTES];
+                                let d_off = r * 64 * 4;
+                                dst[d_off..d_off + 128].copy_from_slice(src);
+                                dst[d_off + 128..d_off + 256].copy_from_slice(src);
+                            }
+                            let _ = self.ctx.flush_cache(dst_ptr, dst_sz);
+                        }
+                    }
+                }
+            }
             self.ctx.run_sync(dfl, &self.dfl_in, &self.dfl_out)?;
+            // Copy dfl_out[00/01] [5, 2, 8, 128] bf16 -> k_cache/v_cache [5, 2, 2048, 128] at pos%2048
+            if self.dfl_in.len() >= 9 && self.dfl_out.len() >= 2 {
+                let win_pos = (pos.max(0) as usize) % 2048;
+                let max_rows = 8.min(2048 - win_pos);
+                let row_bytes = 128 * 2;
+                let slice_bytes = max_rows * row_bytes;
+                for (out_i, in_i) in [(0usize, 7usize), (1usize, 8usize)] {
+                    let s_ptr = self.dfl_out[out_i];
+                    let d_ptr = self.dfl_in[in_i];
+                    let s_sz = 5 * 2 * 8 * row_bytes;
+                    let d_sz = 5 * 2 * 2048 * row_bytes;
+                    let _ = self.ctx.invalidate_cache(s_ptr, s_sz);
+                    if let (Some(sm), Some(dm)) =
+                        (self.ctx.mapped(s_ptr, s_sz), self.ctx.mapped(d_ptr, d_sz))
+                    {
+                        let src = unsafe { std::slice::from_raw_parts(sm.as_ptr(), s_sz) };
+                        let dst = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), d_sz) };
+                        for h in 0..10usize {
+                            let s_off = h * 8 * row_bytes;
+                            let d_off = (h * 2048 + win_pos) * row_bytes;
+                            dst[d_off..d_off + slice_bytes]
+                                .copy_from_slice(&src[s_off..s_off + slice_bytes]);
+                        }
+                        let _ = self.ctx.flush_cache(d_ptr, d_sz);
+                    }
+                }
+            }
             if self.diag && pos <= 6 {
                 for (i, (&ptr, sp)) in self.dfl_out.iter().zip(dfl.outputs()).enumerate() {
                     let take = (sp.bytes as usize).clamp(4, 64);

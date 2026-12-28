@@ -393,9 +393,10 @@ struct Engine {
     ctx: tessera_gpukit::ax8860::Context,
     dflash: bool,
     state_active_zero: bool,
+    diag: bool,
     rope: Vec<u8>,
     ple: Option<PleConfig>,
-    gguf_path: Option<std::path::PathBuf>,
+    gguf_file: Option<std::fs::File>,
     slots: StepSlots,
     loop_model: tessera_gpukit::ax8860::Kernel,
     loop_in: Vec<u64>,
@@ -433,11 +434,10 @@ impl Engine {
     }
 
     fn write_token_embds(&self, toks: &[u32]) -> Result<(), Box<dyn std::error::Error>> {
-        use std::fs::File;
-        use std::io::{Read, Seek, SeekFrom};
+        use std::os::unix::fs::FileExt;
         use tessera_gpukit::device::Device;
 
-        let Some(ref path) = self.gguf_path else {
+        let Some(ref file) = self.gguf_file else {
             return Ok(());
         };
         let Some((ptr, sz)) = self.slots.res_in else {
@@ -446,65 +446,67 @@ impl Engine {
         let row_bytes = 4 * 2048 * 4;
         let max_rows = (sz / row_bytes).max(1);
         let n_rows = toks.len().min(max_rows);
-        let mut file = File::open(path)?;
-        let mut buf = vec![0u8; n_rows * row_bytes];
+        let write_len = (n_rows * row_bytes).min(sz);
+        let mapped = self.ctx.mapped(ptr, write_len).ok_or("res_in unmapped")?;
+        let dst = unsafe { std::slice::from_raw_parts_mut(mapped.as_ptr(), write_len) };
         let mut bf16_row = [0u8; TOKEN_EMBD_ROW_BYTES as usize];
         for (r, &tok_id) in toks.iter().take(n_rows).enumerate() {
             let clamped = u64::from(tok_id).min(TOKEN_EMBD_VOCAB - 1);
-            file.seek(SeekFrom::Start(
+            file.read_exact_at(
+                &mut bf16_row,
                 TOKEN_EMBD_OFFSET + clamped * TOKEN_EMBD_ROW_BYTES,
-            ))?;
-            file.read_exact(&mut bf16_row)?;
+            )?;
             let row_base = r * row_bytes;
             for (i, pair) in bf16_row.as_chunks::<2>().0.iter().enumerate() {
                 let f_bits = (u16::from_le_bytes(*pair) as u32) << 16;
                 let fb = f_bits.to_le_bytes();
                 for branch in 0..4usize {
                     let off = row_base + (branch * 2048 + i) * 4;
-                    buf[off..off + 4].copy_from_slice(&fb);
+                    if off + 4 <= write_len {
+                        dst[off..off + 4].copy_from_slice(&fb);
+                    }
                 }
             }
         }
-        let take = buf.len().min(sz);
-        self.ctx.upload(ptr, &buf[..take])?;
-        self.ctx.flush_cache(ptr, sz)?;
+        self.ctx.flush_cache(ptr, write_len)?;
         Ok(())
     }
 
     fn write_ple_embds(&self, history: &[u32], q: usize) -> Result<(), Box<dyn std::error::Error>> {
-        use std::fs::File;
-        use std::io::{Read, Seek, SeekFrom};
+        use std::os::unix::fs::FileExt;
         use tessera_gpukit::device::Device;
 
-        let (Some(ple), Some(path), Some((ptr, sz))) =
-            (&self.ple, &self.gguf_path, self.slots.ple_embd)
+        let (Some(ple), Some(file), Some((ptr, sz))) =
+            (&self.ple, &self.gguf_file, self.slots.ple_embd)
         else {
             return Ok(());
         };
-        let mut file = File::open(path)?;
-        let row_out_elems = ple.offsets.len() * ple.row_elems;
-        let mut out = Vec::with_capacity(q * row_out_elems * 2);
+        let row_out_bytes = ple.offsets.len() * ple.row_elems * 2;
+        let write_len = (q * row_out_bytes).min(sz);
+        let mapped = self.ctx.mapped(ptr, write_len).ok_or("ple_embd unmapped")?;
+        let dst = unsafe { std::slice::from_raw_parts_mut(mapped.as_ptr(), write_len) };
         let mut row_buf = [0u8; PLE_ROW_BYTES as usize];
+        let mut cursor = 0usize;
         let base_len = history.len().saturating_sub(q);
         for slot in 0..q {
             let end = (base_len + slot + 1).min(history.len());
             let row_ids = ple.row_ids(&history[..end]);
             for rid in row_ids {
-                file.seek(SeekFrom::Start(PLE_OFFSET + rid * PLE_ROW_BYTES))?;
-                file.read_exact(&mut row_buf)?;
+                file.read_exact_at(&mut row_buf, PLE_OFFSET + rid * PLE_ROW_BYTES)?;
                 for block in 0..4usize {
                     let base = block * 34;
                     let scale = f16_to_f32(u16::from_le_bytes([row_buf[base], row_buf[base + 1]]));
                     for &qb in &row_buf[base + 2..base + 34] {
-                        let v = (qb as i8) as f32 * scale;
-                        out.extend_from_slice(&f32_to_bf16_le(v));
+                        if cursor + 2 <= write_len {
+                            let v = (qb as i8) as f32 * scale;
+                            dst[cursor..cursor + 2].copy_from_slice(&f32_to_bf16_le(v));
+                            cursor += 2;
+                        }
                     }
                 }
             }
         }
-        let take = out.len().min(sz);
-        self.ctx.upload(ptr, &out[..take])?;
-        self.ctx.flush_cache(ptr, sz)?;
+        self.ctx.flush_cache(ptr, write_len)?;
         Ok(())
     }
 
@@ -564,28 +566,40 @@ impl Engine {
             self.ctx.flush_cache(ptr, sz)?;
         }
         if self.rope.len() >= 2 * ROPE_HALF_BYTES {
-            let mut cos_buf = Vec::with_capacity((q as usize) * 64);
-            let mut sin_buf = Vec::with_capacity((q as usize) * 64);
-            for off in 0..q {
-                let row = ((pos + off).max(0) as usize) % ROPE_POSITIONS;
-                let c_off = row * ROPE_ROW_F32_BYTES;
-                let s_off = ROPE_HALF_BYTES + c_off;
-                cos_buf.extend_from_slice(&f32_row_to_bf16_bytes(
-                    &self.rope[c_off..c_off + ROPE_ROW_F32_BYTES],
-                ));
-                sin_buf.extend_from_slice(&f32_row_to_bf16_bytes(
-                    &self.rope[s_off..s_off + ROPE_ROW_F32_BYTES],
-                ));
-            }
+            let write_len = (q as usize) * 64;
             if let Some((ptr, sz)) = self.slots.q_cos {
-                let take = cos_buf.len().min(sz);
-                self.ctx.upload(ptr, &cos_buf[..take])?;
-                self.ctx.flush_cache(ptr, sz)?;
+                let take = write_len.min(sz);
+                if let Some(m) = self.ctx.mapped(ptr, take) {
+                    let dst = unsafe { std::slice::from_raw_parts_mut(m.as_ptr(), take) };
+                    for off in 0..q {
+                        let base = (off as usize) * 64;
+                        if base + 64 <= take {
+                            let row = ((pos + off).max(0) as usize) % ROPE_POSITIONS;
+                            let c_off = row * ROPE_ROW_F32_BYTES;
+                            dst[base..base + 64].copy_from_slice(&f32_row_to_bf16_bytes(
+                                &self.rope[c_off..c_off + ROPE_ROW_F32_BYTES],
+                            ));
+                        }
+                    }
+                    self.ctx.flush_cache(ptr, take)?;
+                }
             }
             if let Some((ptr, sz)) = self.slots.q_sin {
-                let take = sin_buf.len().min(sz);
-                self.ctx.upload(ptr, &sin_buf[..take])?;
-                self.ctx.flush_cache(ptr, sz)?;
+                let take = write_len.min(sz);
+                if let Some(m) = self.ctx.mapped(ptr, take) {
+                    let dst = unsafe { std::slice::from_raw_parts_mut(m.as_ptr(), take) };
+                    for off in 0..q {
+                        let base = (off as usize) * 64;
+                        if base + 64 <= take {
+                            let row = ((pos + off).max(0) as usize) % ROPE_POSITIONS;
+                            let s_off = ROPE_HALF_BYTES + row * ROPE_ROW_F32_BYTES;
+                            dst[base..base + 64].copy_from_slice(&f32_row_to_bf16_bytes(
+                                &self.rope[s_off..s_off + ROPE_ROW_F32_BYTES],
+                            ));
+                        }
+                    }
+                    self.ctx.flush_cache(ptr, take)?;
+                }
             }
         }
         Ok(())
@@ -613,7 +627,7 @@ impl Engine {
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-        if !self.dflash && pos <= 6 {
+        if self.diag && !self.dflash && pos <= 6 {
             let mut in_stat = (0.0f32, 0.0f32, 0usize, 0usize);
             if let Some((in0, sz)) = self.slots.res_in {
                 let mut raw = vec![0u8; sz];
@@ -665,8 +679,8 @@ impl Engine {
             let row_bytes = 248_320 * 4;
             if self.dflash && sz < row_bytes {
                 self.ctx.invalidate_cache(out0, sz)?;
-                let mut raw = vec![0u8; sz];
-                self.ctx.download(out0, &mut raw)?;
+                let mapped = self.ctx.mapped(out0, sz).ok_or("head_out unmapped")?;
+                let raw = unsafe { std::slice::from_raw_parts(mapped.as_ptr(), sz) };
                 for c in raw.as_chunks::<4>().0.iter().take(8) {
                     argmaxes.push(i32::from_le_bytes(*c));
                 }
@@ -678,8 +692,8 @@ impl Engine {
                 };
                 let read_sz = n_rows * row_bytes;
                 self.ctx.invalidate_cache(out0, read_sz)?;
-                let mut raw = vec![0u8; read_sz];
-                self.ctx.download(out0, &mut raw)?;
+                let mapped = self.ctx.mapped(out0, read_sz).ok_or("head_out unmapped")?;
+                let raw = unsafe { std::slice::from_raw_parts(mapped.as_ptr(), read_sz) };
                 for r in 0..n_rows {
                     let row = &raw[r * row_bytes..(r + 1) * row_bytes];
                     let mut best_v = f32::NEG_INFINITY;
@@ -692,7 +706,7 @@ impl Engine {
                         }
                     }
                     argmaxes.push(best_i);
-                    if !self.dflash && r == 0 && pos <= 6 {
+                    if self.diag && !self.dflash && r == 0 && pos <= 6 {
                         let st = f32_stats(row);
                         eprintln!(
                             "  [diag] pos={pos} logits=(min={:.4},max={:.4},nan={},nz={}) argmax={best_i} best={best_v:.5}",
@@ -924,6 +938,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut gguf_arg = PathBuf::from("/mnt/models/deploy_1223/35b/1m/Qwen4-35B-A3B-NVFP4.gguf");
     let mut dflash = false;
     let mut state_active_zero = false;
+    let mut diag = false;
     let mut dfl_axmodel =
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dfl_step_fused_mxfp8.axmodel");
     let mut dflash_pack =
@@ -939,6 +954,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--gguf" => gguf_arg = PathBuf::from(args.next().ok_or("missing value for --gguf")?),
             "--dflash" => dflash = true,
             "--state-active-zero" => state_active_zero = true,
+            "--diag" => diag = true,
             "--dfl-axmodel" => {
                 dfl_axmodel = PathBuf::from(args.next().ok_or("missing value for --dfl-axmodel")?)
             }
@@ -1273,13 +1289,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let rope_bytes = rope.len();
+    let gguf_file = gguf_path.as_ref().and_then(|p| fs::File::open(p).ok());
     let engine = Engine {
         ctx: ctx_ref.clone(),
         dflash,
         state_active_zero,
+        diag,
         rope,
         ple,
-        gguf_path,
+        gguf_file,
         slots,
         loop_model,
         loop_in,

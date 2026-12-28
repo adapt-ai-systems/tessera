@@ -1248,6 +1248,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     cur_tok = first;
                 }
 
+                if stream_mode {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.flush();
+                }
+
                 let mut total_ms = 0.0f64;
                 let mut ids = Vec::with_capacity(max_tokens);
                 for _ in 0..max_tokens {
@@ -1256,6 +1262,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     total_ms += ms;
                     let next_u = next_id.max(0) as u32;
                     ids.push(next_u);
+                    if stream_mode {
+                        let piece = if vocab_size > 0 {
+                            vocab.decode(&[next_u])
+                        } else {
+                            format!(" {next_u}")
+                        };
+                        let chunk = serde_json::json!({
+                            "id": "chatcmpl-ax8860",
+                            "object": "chat.completion.chunk",
+                            "model": "qwen4-35b-a3b-nvfp4",
+                            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": null}]
+                        })
+                        .to_string();
+                        if stream
+                            .write_all(format!("data: {chunk}\n\n").as_bytes())
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let _ = stream.flush();
+                    }
                     cur_tok = next_u;
                     pos += step_inc;
                     if next_u == EOS_TOKEN_ID {
@@ -1269,29 +1296,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 tok_total += n_gen as u64;
                 last_round_ms = round_ms;
                 last_tps = tps;
-                let text = if vocab_size > 0 {
-                    vocab.decode(&ids)
-                } else {
-                    format!(
-                        "ax8860:{mode}:tokens={n_gen}:last_id={}",
-                        ids.last().copied().unwrap_or(0)
-                    )
-                };
                 if stream_mode {
-                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
-                    let _ = stream.write_all(hdr.as_bytes());
-                    let chunk = serde_json::json!({
+                    let done_chunk = serde_json::json!({
                         "id": "chatcmpl-ax8860",
                         "object": "chat.completion.chunk",
                         "model": "qwen4-35b-a3b-nvfp4",
-                        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}],
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                         "timings": {"predicted_n": n_gen, "predicted_ms": total_ms, "predicted_per_second": tps, "round_ms": round_ms}
                     })
                     .to_string();
-                    let _ =
-                        stream.write_all(format!("data: {chunk}\n\ndata: [DONE]\n\n").as_bytes());
+                    let _ = stream
+                        .write_all(format!("data: {done_chunk}\n\ndata: [DONE]\n\n").as_bytes());
                     let _ = stream.flush();
                 } else {
+                    let text = if vocab_size > 0 {
+                        vocab.decode(&ids)
+                    } else {
+                        format!(
+                            "ax8860:{mode}:tokens={n_gen}:last_id={}",
+                            ids.last().copied().unwrap_or(0)
+                        )
+                    };
                     let resp = serde_json::json!({
                         "id": "chatcmpl-ax8860",
                         "object": "chat.completion",

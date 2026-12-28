@@ -8,6 +8,10 @@ mod codebooks_test;
 mod lut;
 #[cfg(test)]
 mod lut_test;
+#[allow(dead_code)]
+mod plan;
+#[cfg(test)]
+mod plan_test;
 mod runtime;
 #[cfg(test)]
 mod runtime_test;

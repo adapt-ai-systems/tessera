@@ -1424,7 +1424,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let db = fs::read(&dfl_axmodel)?;
         let dm = ctx_ref.load_axmodel(&db)?;
         drop(db);
-        for spec in dm.inputs() {
+        for (i, spec) in dm.inputs().iter().enumerate() {
             let bytes = spec.bytes.max(64) as usize;
             let raw_bytes = spec.bytes as usize;
             let match_idx = pack_entries
@@ -1450,6 +1450,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
             }
+            eprintln!(
+                "  [dfl_in unbound {i:02}] bytes={} shape={:?}",
+                spec.bytes, spec.shape
+            );
             let ptr = if bytes > 256 * 1024 * 1024 {
                 pool.alloc_uncached(bytes)?
             } else {

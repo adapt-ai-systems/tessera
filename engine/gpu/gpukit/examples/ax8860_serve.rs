@@ -1430,7 +1430,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let match_idx = pack_entries
                 .iter()
                 .enumerate()
-                .find(|(idx, (_, e))| !used[*idx] && e.bytes as usize == raw_bytes)
+                .find(|(idx, (n, e))| {
+                    !used[*idx]
+                        && !spec.name.is_empty()
+                        && n == &spec.name
+                        && e.bytes as usize == raw_bytes
+                })
                 .map(|(idx, _)| idx);
             if let Some(idx) = match_idx {
                 let (_, e) = &pack_entries[idx];
@@ -1451,8 +1456,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             eprintln!(
-                "  [dfl_in unbound {i:02}] bytes={} shape={:?}",
-                spec.bytes, spec.shape
+                "  [dfl_in unbound {i:02}] name={} bytes={} shape={:?}",
+                spec.name, spec.bytes, spec.shape
             );
             let ptr = if bytes > 256 * 1024 * 1024 {
                 pool.alloc_uncached(bytes)?

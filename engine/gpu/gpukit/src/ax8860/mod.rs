@@ -99,6 +99,7 @@ pub struct Graph;
 /// Tensor metadata reported by `AX_ENGINE_GetIOInfo`.
 #[derive(Clone, Debug)]
 pub struct IoSpec {
+    pub name: String,
     pub bytes: u64,
     pub shape: Vec<i32>,
 }
@@ -140,7 +141,15 @@ fn read_io_specs(ptr: *mut runtime::AxEngineIoMeta, count: u32) -> Vec<IoSpec> {
         } else {
             Vec::new()
         };
+        let name = if !meta.p_name.is_null() {
+            unsafe { std::ffi::CStr::from_ptr(meta.p_name) }
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        };
         specs.push(IoSpec {
+            name,
             bytes: meta.n_size,
             shape,
         });

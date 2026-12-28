@@ -69,6 +69,7 @@ struct StepSlots {
     positions: Option<(u64, usize)>,
     kv_length: Option<(u64, usize)>,
     query_count: Option<(u64, usize)>,
+    valid_tokens: Option<(u64, usize)>,
     q_cos: Option<(u64, usize)>,
     q_sin: Option<(u64, usize)>,
 }
@@ -152,11 +153,18 @@ impl Engine {
         use tessera_gpukit::device::Device;
         self.write_token_embd(tok_id)?;
         let q: i32 = if self.dflash { 8 } else { 1 };
+        if pos < 0 || kv_len < 1 {
+            return Err(format!("invalid verify8 state: pos={pos} kv_len={kv_len} q={q}").into());
+        }
         if let Some((ptr, sz)) = self.slots.kv_length {
             self.ctx.upload(ptr, &kv_len.to_le_bytes())?;
             self.ctx.flush_cache(ptr, sz)?;
         }
         if let Some((ptr, sz)) = self.slots.query_count {
+            self.ctx.upload(ptr, &q.to_le_bytes())?;
+            self.ctx.flush_cache(ptr, sz)?;
+        }
+        if let Some((ptr, sz)) = self.slots.valid_tokens {
             self.ctx.upload(ptr, &q.to_le_bytes())?;
             self.ctx.flush_cache(ptr, sz)?;
         }
@@ -475,6 +483,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         positions: None,
         kv_length: None,
         query_count: None,
+        valid_tokens: None,
         q_cos: None,
         q_sin: None,
     };
@@ -518,7 +527,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "res_in" => slots.res_in = Some((p, bytes)),
                 "positions" => slots.positions = Some((p, bytes)),
                 "kv_length" => slots.kv_length = Some((p, bytes)),
-                "query_count" | "valid_tokens" => slots.query_count = Some((p, bytes)),
+                "query_count" => slots.query_count = Some((p, bytes)),
+                "valid_tokens" => slots.valid_tokens = Some((p, bytes)),
                 "q_cos" => slots.q_cos = Some((p, bytes)),
                 "q_sin" => slots.q_sin = Some((p, bytes)),
                 _ => {}
@@ -715,7 +725,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let step_inc = if dflash { 8i32 } else { 1i32 };
                 for step_i in 0..max_tokens {
                     let pos = (step_i as i32) * step_inc;
-                    let (ms, next_id) = engine.step(pos, pos + step_inc, cur_tok)?;
+                    let (ms, next_id) = engine.step(pos, pos + 1, cur_tok)?;
                     total_ms += ms;
                     let next_u = next_id.max(0) as u32;
                     ids.push(next_u);

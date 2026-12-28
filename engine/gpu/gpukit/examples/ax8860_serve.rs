@@ -372,6 +372,9 @@ struct StepSlots {
     gdn_conv_sel: Option<(u64, usize)>,
     qsa_raw_tail: Option<(u64, usize)>,
     qsa_tail_rows_out: Option<(u64, usize)>,
+    cos_block_base: Option<(u64, usize)>,
+    index_cos: Option<(u64, usize)>,
+    index_sin: Option<(u64, usize)>,
     ple_tmp: Option<(u64, usize)>,
     feat_out: Option<(u64, usize)>,
     feat_rows_out: Option<(u64, usize)>,
@@ -1369,6 +1372,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         gdn_conv_sel: None,
         qsa_raw_tail: None,
         qsa_tail_rows_out: None,
+        cos_block_base: None,
+        index_cos: None,
+        index_sin: None,
         ple_tmp: None,
         feat_out: None,
         feat_rows_out: None,
@@ -1464,8 +1470,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "ple_state" => slots.ple_state = Some((p, bytes)),
                 "gdn_state_sel" => slots.gdn_state_sel = Some((p, bytes)),
                 "gdn_conv_sel" => slots.gdn_conv_sel = Some((p, bytes)),
-                "qsa_raw_tail" => slots.qsa_raw_tail = Some((p, bytes)),
-                "qsa_tail_rows_out" => slots.qsa_tail_rows_out = Some((p, bytes)),
+                "qsa_raw_tail" => {
+                    eprintln!("  [init] qsa_raw_tail bytes={bytes} shape={:?}", spec.shape);
+                    slots.qsa_raw_tail = Some((p, bytes));
+                }
+                "qsa_tail_rows_out" => {
+                    eprintln!(
+                        "  [init] qsa_tail_rows_out bytes={bytes} shape={:?}",
+                        spec.shape
+                    );
+                    slots.qsa_tail_rows_out = Some((p, bytes));
+                }
+                "cos_block_base" => {
+                    eprintln!(
+                        "  [init] cos_block_base bytes={bytes} shape={:?}",
+                        spec.shape
+                    );
+                    slots.cos_block_base = Some((p, bytes));
+                }
+                "index_cos" => {
+                    eprintln!("  [init] index_cos bytes={bytes} shape={:?}", spec.shape);
+                    slots.index_cos = Some((p, bytes));
+                }
+                "index_sin" => {
+                    eprintln!("  [init] index_sin bytes={bytes} shape={:?}", spec.shape);
+                    slots.index_sin = Some((p, bytes));
+                }
                 "ple_tmp" => slots.ple_tmp = Some((p, bytes)),
                 "feat_out" => slots.feat_out = Some((p, bytes)),
                 "feat_rows_out" => slots.feat_rows_out = Some((p, bytes)),

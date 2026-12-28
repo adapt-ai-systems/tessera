@@ -522,7 +522,11 @@ impl Engine {
     ) -> Result<(), Box<dyn std::error::Error>> {
         use tessera_gpukit::device::Device;
         self.write_token_embds(toks)?;
-        let q: i32 = if self.dflash { 8 } else { 1 };
+        let q: i32 = if self.dflash {
+            toks.len().clamp(1, 8) as i32
+        } else {
+            1
+        };
         self.write_ple_embds(history, q as usize)?;
         if pos < 0 || kv_len < 1 {
             return Err(format!("invalid state: pos={pos} kv_len={kv_len} q={q}").into());
@@ -647,7 +651,7 @@ impl Engine {
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-        if self.diag && !self.dflash && pos <= 6 {
+        if self.diag && pos <= 6 {
             let mut in_stat = (0.0f32, 0.0f32, 0usize, 0usize);
             if let Some((in0, sz)) = self.slots.res_in {
                 let mut raw = vec![0u8; sz];
@@ -726,11 +730,15 @@ impl Engine {
                         }
                     }
                     argmaxes.push(best_i);
-                    if self.diag && !self.dflash && r == 0 && pos <= 6 {
+                    if self.diag && r == 0 && pos <= 6 {
                         let st = f32_stats(row);
                         eprintln!(
-                            "  [diag] pos={pos} logits=(min={:.4},max={:.4},nan={},nz={}) argmax={best_i} best={best_v:.5}",
-                            st.0, st.1, st.2, st.3
+                            "  [diag] pos={pos} q={} logits=(min={:.4},max={:.4},nan={},nz={}) argmax={best_i} best={best_v:.5}",
+                            toks.len(),
+                            st.0,
+                            st.1,
+                            st.2,
+                            st.3
                         );
                     }
                 }

@@ -260,6 +260,11 @@ struct StepSlots {
     valid_tokens: Option<(u64, usize)>,
     q_cos: Option<(u64, usize)>,
     q_sin: Option<(u64, usize)>,
+    gdn_state: Option<(u64, usize)>,
+    gdn_conv: Option<(u64, usize)>,
+    ple_state: Option<(u64, usize)>,
+    gdn_state_sel: Option<(u64, usize)>,
+    gdn_conv_sel: Option<(u64, usize)>,
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
@@ -280,6 +285,7 @@ fn f32_row_to_bf16_bytes(src: &[u8]) -> [u8; 64] {
 struct Engine {
     ctx: tessera_gpukit::ax8860::Context,
     dflash: bool,
+    state_active_zero: bool,
     rope: Vec<u8>,
     gguf_path: Option<std::path::PathBuf>,
     slots: StepSlots,
@@ -297,6 +303,24 @@ struct Engine {
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 impl Engine {
+    fn reset_state(&self) -> Result<(), Box<dyn std::error::Error>> {
+        use tessera_gpukit::device::Device;
+        for (ptr, sz) in [
+            self.slots.gdn_state,
+            self.slots.gdn_conv,
+            self.slots.ple_state,
+            self.slots.gdn_state_sel,
+            self.slots.gdn_conv_sel,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.ctx.zero(ptr, sz)?;
+            let _ = self.ctx.flush_cache(ptr, sz);
+        }
+        Ok(())
+    }
+
     fn write_token_embd(&self, tok_id: u32) -> Result<(), Box<dyn std::error::Error>> {
         use std::fs::File;
         use std::io::{Read, Seek, SeekFrom};
@@ -344,7 +368,11 @@ impl Engine {
             return Err(format!("invalid state: pos={pos} kv_len={kv_len} q={q}").into());
         }
         if let Some((ptr, sz)) = self.slots.state_active {
-            let active = if pos > 0 { 1.0f32 } else { 0.0f32 };
+            let active = if pos > 0 && !self.state_active_zero {
+                1.0f32
+            } else {
+                0.0f32
+            };
             let bytes = active.to_le_bytes();
             let take = bytes.len().min(sz);
             self.ctx.upload(ptr, &bytes[..take])?;
@@ -434,9 +462,22 @@ impl Engine {
                 self.ctx.download(loop_out0, &mut raw)?;
                 res_stat = f32_stats(&raw);
             }
-            let active = if pos > 0 { 1.0f32 } else { 0.0f32 };
+            let mut gdn_stat = (0.0f32, 0.0f32, 0usize, 0usize);
+            if let Some((gp, gsz)) = self.slots.gdn_state {
+                let take = gsz.min(1024 * 1024);
+                let _ = self.ctx.invalidate_cache(gp, take);
+                let mut raw = vec![0u8; take];
+                if self.ctx.download(gp, &mut raw).is_ok() {
+                    gdn_stat = f32_stats(&raw);
+                }
+            }
+            let active = if pos > 0 && !self.state_active_zero {
+                1.0f32
+            } else {
+                0.0f32
+            };
             eprintln!(
-                "  [diag] pos={pos} kv_len={kv_len} tok={tok_id} active={active} res_in=({:.3},{:.3},nan={},nz={}) res_out=({:.3},{:.3},nan={},nz={})",
+                "  [diag] pos={pos} kv_len={kv_len} tok={tok_id} active={active} res_in=({:.3},{:.3},nan={},nz={}) res_out=({:.3},{:.3},nan={},nz={}) gdn=({:.3},{:.3},nan={},nz={})",
                 in_stat.0,
                 in_stat.1,
                 in_stat.2,
@@ -444,7 +485,11 @@ impl Engine {
                 res_stat.0,
                 res_stat.1,
                 res_stat.2,
-                res_stat.3
+                res_stat.3,
+                gdn_stat.0,
+                gdn_stat.1,
+                gdn_stat.2,
+                gdn_stat.3
             );
         }
 
@@ -685,6 +730,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut kdir = PathBuf::from("/mnt/models/release_35b_v2_1228/kdir");
     let mut gguf_arg = PathBuf::from("/mnt/models/deploy_1223/35b/1m/Qwen4-35B-A3B-NVFP4.gguf");
     let mut dflash = false;
+    let mut state_active_zero = false;
     let mut dfl_axmodel =
         PathBuf::from("/mnt/models/deploy_1223/35b/1m/heads/dfl_step_fused_2stage.axmodel");
     let mut ver_head_axmodel =
@@ -698,6 +744,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--kdir" => kdir = PathBuf::from(args.next().ok_or("missing value for --kdir")?),
             "--gguf" => gguf_arg = PathBuf::from(args.next().ok_or("missing value for --gguf")?),
             "--dflash" => dflash = true,
+            "--state-active-zero" => state_active_zero = true,
             "--dfl-axmodel" => {
                 dfl_axmodel = PathBuf::from(args.next().ok_or("missing value for --dfl-axmodel")?)
             }
@@ -743,6 +790,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         valid_tokens: None,
         q_cos: None,
         q_sin: None,
+        gdn_state: None,
+        gdn_conv: None,
+        ple_state: None,
+        gdn_state_sel: None,
+        gdn_conv_sel: None,
     };
 
     let t_load = Instant::now();
@@ -797,6 +849,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "valid_tokens" => slots.valid_tokens = Some((p, bytes)),
                 "q_cos" => slots.q_cos = Some((p, bytes)),
                 "q_sin" => slots.q_sin = Some((p, bytes)),
+                "gdn_state" => slots.gdn_state = Some((p, bytes)),
+                "gdn_conv" => slots.gdn_conv = Some((p, bytes)),
+                "ple_state" => slots.ple_state = Some((p, bytes)),
+                "gdn_state_sel" => slots.gdn_state_sel = Some((p, bytes)),
+                "gdn_conv_sel" => slots.gdn_conv_sel = Some((p, bytes)),
                 _ => {}
             }
             p
@@ -914,6 +971,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Engine {
         ctx: ctx_ref.clone(),
         dflash,
+        state_active_zero,
         rope,
         gguf_path,
         slots,
@@ -987,6 +1045,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let stream_mode = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
                 let prompt_text = extract_prompt(&req);
                 let prompt_ids = vocab.encode(&prompt_text);
+                engine.reset_state()?;
                 let mut pos = 0i32;
                 let mut cur_tok = BOS_TOKEN_ID;
                 let step_inc = if dflash { 8i32 } else { 1i32 };

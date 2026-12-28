@@ -407,6 +407,9 @@ struct Engine {
     dfl_model: Option<tessera_gpukit::ax8860::Kernel>,
     dfl_in: Vec<u64>,
     dfl_out: Vec<u64>,
+    inj_model: Option<tessera_gpukit::ax8860::Kernel>,
+    inj_in: Vec<u64>,
+    inj_out: Vec<u64>,
     _pool: CmmPool<'static>,
 }
 
@@ -620,6 +623,23 @@ impl Engine {
         let t0 = Instant::now();
         self.ctx
             .run_sync(&self.loop_model, &self.loop_in, &self.loop_out)?;
+        if let Some(ref inj) = self.inj_model {
+            if let (Some((fp, fsz)), Some(&inj0)) = (self.slots.feat_out, self.inj_in.first()) {
+                let inj0_sz = inj.inputs()[0].bytes.max(64) as usize;
+                let copy_len = fsz.min(inj0_sz);
+                if let (Some(src_m), Some(dst_m)) = (
+                    self.ctx.mapped(fp, copy_len),
+                    self.ctx.mapped(inj0, copy_len),
+                ) {
+                    let _ = self.ctx.invalidate_cache(fp, copy_len);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src_m.as_ptr(), dst_m.as_ptr(), copy_len);
+                    }
+                    let _ = self.ctx.flush_cache(inj0, copy_len);
+                }
+            }
+            self.ctx.run_sync(inj, &self.inj_in, &self.inj_out)?;
+        }
         self.ctx
             .run_sync(&self.head_model, &self.head_in, &self.head_out)?;
         if let Some(ref dfl) = self.dfl_model {
@@ -1191,6 +1211,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dfl_model = None;
     let mut dfl_in = Vec::new();
     let mut dfl_out = Vec::new();
+    let mut inj_model = None;
+    let mut inj_in = Vec::new();
+    let mut inj_out = Vec::new();
     if dflash {
         let pack_dir = dflash_pack.parent().unwrap_or(kdir.as_path());
         let pack_entries: Vec<(String, BankEntry)> = if dflash_pack.exists() {
@@ -1305,24 +1328,57 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let ib = fs::read(&dfl_inject_axmodel)?;
             let im = ctx_ref.load_axmodel(&ib)?;
             drop(ib);
+            let inj_names = [
+                "", "", "", "enc_norm", "fc", "fc_scale", "k_norm", "wk", "wk_scale", "wv",
+                "wv_scale",
+            ];
+            let mut inj_bound = 0usize;
+            for (i, sp) in im.inputs().iter().enumerate() {
+                let bytes = sp.bytes.max(64) as usize;
+                let raw_bytes = sp.bytes as usize;
+                let target_name = inj_names.get(i).copied().unwrap_or("");
+                let found = if !target_name.is_empty() {
+                    pack_entries
+                        .iter()
+                        .find(|(n, e)| n == target_name && e.bytes as usize == raw_bytes)
+                } else {
+                    None
+                };
+                if let Some((_, e)) = found {
+                    let fpath = pack_dir.join(&e.file);
+                    if fpath.exists() {
+                        let p = pool.alloc_cached(bytes)?;
+                        if raw_bytes < bytes {
+                            ctx_ref.zero(p, bytes)?;
+                        }
+                        stream_bank(ctx_ref, &fpath, e.offset, raw_bytes, p)?;
+                        if raw_bytes < bytes {
+                            ctx_ref.flush_cache(p, bytes)?;
+                        }
+                        inj_bound += 1;
+                        inj_in.push(p);
+                        continue;
+                    }
+                }
+                let p = pool.alloc_cached(bytes)?;
+                ctx_ref.zero(p, bytes)?;
+                ctx_ref.flush_cache(p, bytes)?;
+                inj_in.push(p);
+            }
+            for sp in im.outputs() {
+                let bytes = sp.bytes.max(64) as usize;
+                let p = pool.alloc_cached(bytes)?;
+                ctx_ref.zero(p, bytes)?;
+                ctx_ref.flush_cache(p, bytes)?;
+                inj_out.push(p);
+            }
             eprintln!(
-                "  [init] dfl_inject={} inputs={} outputs={}",
+                "  [init] dfl_inject={} bound={inj_bound}/8 inputs={} outputs={}",
                 dfl_inject_axmodel.display(),
                 im.inputs().len(),
                 im.outputs().len()
             );
-            for (i, sp) in im.inputs().iter().enumerate() {
-                eprintln!(
-                    "    [inject in {i:02}] bytes={} shape={:?}",
-                    sp.bytes, sp.shape
-                );
-            }
-            for (i, sp) in im.outputs().iter().enumerate() {
-                eprintln!(
-                    "    [inject out {i:02}] bytes={} shape={:?}",
-                    sp.bytes, sp.shape
-                );
-            }
+            inj_model = Some(im);
         }
     }
 
@@ -1346,6 +1402,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         dfl_model,
         dfl_in,
         dfl_out,
+        inj_model,
+        inj_in,
+        inj_out,
         _pool: pool,
     };
 
@@ -1366,6 +1425,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let Ok(mut stream) = conn else {
             continue;
         };
+        let _ = stream.set_nodelay(true);
         let Ok((method, path, body)) = read_http_request(&mut stream) else {
             continue;
         };

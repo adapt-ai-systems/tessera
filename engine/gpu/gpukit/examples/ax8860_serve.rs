@@ -364,6 +364,8 @@ struct StepSlots {
     q_cos: Option<(u64, usize)>,
     q_sin: Option<(u64, usize)>,
     gdn_state: Option<(u64, usize)>,
+    gdn_state_fold: Option<(u64, usize)>,
+    gdn_accept: Option<(u64, usize)>,
     gdn_conv: Option<(u64, usize)>,
     ple_state: Option<(u64, usize)>,
     gdn_state_sel: Option<(u64, usize)>,
@@ -371,6 +373,7 @@ struct StepSlots {
     qsa_raw_tail: Option<(u64, usize)>,
     ple_tmp: Option<(u64, usize)>,
     feat_out: Option<(u64, usize)>,
+    feat_rows_out: Option<(u64, usize)>,
     cache_location: Option<(u64, usize)>,
 }
 
@@ -419,6 +422,8 @@ impl Engine {
         use tessera_gpukit::device::Device;
         for (ptr, sz) in [
             self.slots.gdn_state,
+            self.slots.gdn_state_fold,
+            self.slots.gdn_accept,
             self.slots.gdn_conv,
             self.slots.ple_state,
             self.slots.gdn_state_sel,
@@ -426,6 +431,7 @@ impl Engine {
             self.slots.qsa_raw_tail,
             self.slots.ple_tmp,
             self.slots.feat_out,
+            self.slots.feat_rows_out,
         ]
         .into_iter()
         .flatten()
@@ -554,6 +560,15 @@ impl Engine {
             self.ctx.upload(ptr, &q.to_le_bytes())?;
             self.ctx.flush_cache(ptr, sz)?;
         }
+        if let Some((ptr, sz)) = self.slots.gdn_accept {
+            let mut bytes = [0u8; 32];
+            for k in 0..(q as usize).min(8) {
+                bytes[k * 4..k * 4 + 4].copy_from_slice(&1i32.to_le_bytes());
+            }
+            let take = bytes.len().min(sz);
+            self.ctx.upload(ptr, &bytes[..take])?;
+            self.ctx.flush_cache(ptr, sz)?;
+        }
         if let Some((ptr, sz)) = self.slots.positions {
             let mut bytes = Vec::with_capacity((q as usize) * 4);
             for off in 0..q {
@@ -675,13 +690,31 @@ impl Engine {
                     gdn_stat = f32_stats(&raw);
                 }
             }
+            let mut fold_nz = 0usize;
+            if let Some((fp, fsz)) = self.slots.gdn_state_fold {
+                let take = fsz.min(1024 * 1024);
+                let _ = self.ctx.invalidate_cache(fp, take);
+                let mut raw = vec![0u8; take];
+                if self.ctx.download(fp, &mut raw).is_ok() {
+                    fold_nz = f32_stats(&raw).3;
+                }
+            }
+            let mut conv_nz = 0usize;
+            if let Some((cp, csz)) = self.slots.gdn_conv {
+                let take = csz.min(256 * 1024);
+                let _ = self.ctx.invalidate_cache(cp, take);
+                let mut raw = vec![0u8; take];
+                if self.ctx.download(cp, &mut raw).is_ok() {
+                    conv_nz = f32_stats(&raw).3;
+                }
+            }
             let active = if pos > 0 && !self.state_active_zero {
                 1.0f32
             } else {
                 0.0f32
             };
             eprintln!(
-                "  [diag] pos={pos} kv_len={kv_len} tok={tok_id} active={active} res_in=({:.3},{:.3},nan={},nz={}) res_out=({:.3},{:.3},nan={},nz={}) gdn=({:.3},{:.3},nan={},nz={})",
+                "  [diag] pos={pos} kv_len={kv_len} tok={tok_id} active={active} res_in=({:.3},{:.3},nan={},nz={}) res_out=({:.3},{:.3},nan={},nz={}) gdn=({:.3},{:.3},nan={},nz={}) fold_nz={fold_nz} conv_nz={conv_nz}",
                 in_stat.0,
                 in_stat.1,
                 in_stat.2,
@@ -1044,6 +1077,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         q_cos: None,
         q_sin: None,
         gdn_state: None,
+        gdn_state_fold: None,
+        gdn_accept: None,
         gdn_conv: None,
         ple_state: None,
         gdn_state_sel: None,
@@ -1051,6 +1086,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         qsa_raw_tail: None,
         ple_tmp: None,
         feat_out: None,
+        feat_rows_out: None,
         cache_location: None,
     };
 
@@ -1127,6 +1163,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "q_cos" => slots.q_cos = Some((p, bytes)),
                 "q_sin" => slots.q_sin = Some((p, bytes)),
                 "gdn_state" => slots.gdn_state = Some((p, bytes)),
+                "gdn_state_fold" => slots.gdn_state_fold = Some((p, bytes)),
+                "gdn_accept" => slots.gdn_accept = Some((p, bytes)),
                 "gdn_conv" => slots.gdn_conv = Some((p, bytes)),
                 "ple_state" => slots.ple_state = Some((p, bytes)),
                 "gdn_state_sel" => slots.gdn_state_sel = Some((p, bytes)),
@@ -1134,6 +1172,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "qsa_raw_tail" => slots.qsa_raw_tail = Some((p, bytes)),
                 "ple_tmp" => slots.ple_tmp = Some((p, bytes)),
                 "feat_out" => slots.feat_out = Some((p, bytes)),
+                "feat_rows_out" => slots.feat_rows_out = Some((p, bytes)),
                 "cache_location" => {
                     eprintln!("  [init] cache_location bytes={bytes}");
                     slots.cache_location = Some((p, bytes));

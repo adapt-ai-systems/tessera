@@ -45,7 +45,7 @@ fn selected(
     }
 }
 
-/// Eight-element strips of each of `of`, at 0 and then at 8.
+/// Eight-element strips of `of`, at 0 then at 8.
 fn strips(of: &[u32]) -> Vec<Value> {
     let at = |at| of.iter().map(move |&v| fval(8, Home::Slice(Val(v), at)));
     at(0).chain(at(8)).collect()

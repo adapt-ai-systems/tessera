@@ -106,7 +106,7 @@ fn ran(plan: Plan, weights: &[Tensor], inputs: &[Tensor]) -> Tensor {
     runner.run(&feeds).unwrap().remove(0)
 }
 
-/// `t` as `form` stores it.
+/// Rounds `t` through `form`.
 fn rounded(t: &Tensor, form: &dyn Load) -> Tensor {
     Tensor::f32(t.shape.clone(), form.roundtrip(t.floats().unwrap()))
 }

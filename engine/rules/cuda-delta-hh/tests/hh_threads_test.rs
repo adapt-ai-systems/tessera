@@ -87,7 +87,8 @@ fn cuda_hh_thread_knobs() {
     }
     let src = step_text(&plan(4, &d_no_co).steps[0]);
     for (k, n) in [("DEC", 2), ("C128", 3), ("C64", 4), ("N16", 6)] {
-        assert!(src.contains(&format!("#define CDH_{k}_GROUPS {n}\n")), "{k}");
+        let def = format!("#define CDH_{k}_GROUPS {n}\n");
+        assert!(src.contains(&def), "{def}");
     }
     let p = plan(4, &tuned(&wide, &["cuda_delta_hh_dec:cdh_threads=49"]));
     check(&p.steps[0], "cuda_delta_hh_dec128_t64", (48, 1), 64);
@@ -220,7 +221,8 @@ fn cuda_hh_co_parity() {
     // Peek + Commit round-trip parity on Mistral 5 Flash TP=2 geometry.
     let gr = hh_graph(16, [20, 20, 128, 64], 3);
     let g = retyped(gr.clone(), Bf, Bf);
-    let dev = co_dev(&base.clone().pinned(bp), &[&CO_ON[..], &["warps=4"][..]].concat());
+    let kn = [&CO_ON[..], &["warps=4"][..]].concat();
+    let dev = co_dev(&base.clone().pinned(bp), &kn);
     let pp = lower(&g, 0, &[(Rows, 8), (PEEK, 1)], &dev).unwrap();
     let cm = pp.commit();
     let mut run = open(pp, &settings).unwrap();

@@ -359,8 +359,8 @@ fn cuda_hh_wy_prefill() {
                 (-4.0, 1_056_768.0, 16_384.0, 1.0),
                 (-1.0 / 128.0, 2_064.0, 32.0, 1.0 / 512.0),
             ] {
-                let w20 = (20, v20, 0.625);
-                hilos.push(sp30(&[(0, v0, 1.0), w20, (29, v29, 1.0), (30, v30, 1.0)], &[]));
+                let (w0, w20) = ((0, v0, 1.0), (20, v20, 0.625));
+                hilos.push(sp30(&[w0, w20, (29, v29, 1.0), (30, v30, 1.0)], &[]));
             }
             let (q_cq, k_cq): (&[f32], &[f32]) =
                 (&[1.0, 0.0, 3.0 / 1024.0], &[0.5, 0.0, 0.5, 0.5, 0.5]);
@@ -368,7 +368,8 @@ fn cuda_hh_wy_prefill() {
             let cq_qk = hh_sparse_input(256, 0, 30, &cq_ws, &[(29, k_cq)], q_cq, &[]);
             let cq_dec = hh_sparse_input(1, 256, 0, &[], &[], q_cq, &[]);
             let cqg_ws = [(29, 128.0, 1.0), (30, 0.0625, 1.0)];
-            hilos.push(hh_sparse_input(256, 0, 30, &cqg_ws, &[], &[1.0], &[(30, -0.25)]));
+            let cqg = hh_sparse_input(256, 0, 30, &cqg_ws, &[], &[1.0], &[(30, -0.25)]);
+            hilos.push(cqg);
             let mut go: Vec<_> = (21..=39).map(|r| (r, -64.0_f32)).collect();
             let mut go2: Vec<_> = (21..=39).map(|r| (r, -120.0_f32)).collect();
             go.push((40, -1.0 / 16384.0));

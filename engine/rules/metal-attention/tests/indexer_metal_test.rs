@@ -547,7 +547,8 @@ fn tx_dispatch_on_metal4() {
         let src = rule_step(&p, k, Some(k)).kernel.source();
         src.entry().to_string()
     };
-    for (k_form, sfx) in [(BF16_FORM as Form, "bf16"), (F16_FORM, "f16"), (FP8_FORM, "fp8")] {
+    let forms: [(Form, &str); 3] = [(BF16_FORM, "bf16"), (F16_FORM, "f16"), (FP8_FORM, "fp8")];
+    for (k_form, sfx) in forms {
         let dev = Device::guess(&host())
             .on(m5.clone())
             .pinned(Pins::default().kept(k_form));

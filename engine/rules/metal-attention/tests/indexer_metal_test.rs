@@ -171,13 +171,17 @@ fn indexer_metal_ragged_matches() {
             pins = pins.kept(kv_form);
         }
         for &layout in &layouts {
-            let mut device = Device::guess(&settings)
+            let mut dev = Device::guess(&settings)
                 .favoring("indexer_metal")
                 .pinned(pins.clone());
-            device.kept = layout;
+            dev.kept = layout;
             let tag = format!("h={heads} d={dim} {} {}", kv_form.name(), layout.name());
-            let steps: [&Segs; 2] = [&[(0, 0, 19), (1, 0, 7)], &[(0, 19, 1), (1, 7, 1), (2, 0, 5)]];
-            check_steps(&g, &settings, &device, &mut draws, (heads, dim, tol), &steps, &tag);
+            let steps: [&Segs; 2] = [
+                &[(0, 0, 19), (1, 0, 7)],
+                &[(0, 19, 1), (1, 7, 1), (2, 0, 5)],
+            ];
+            let case = (heads, dim, tol);
+            check_steps(&g, &settings, &dev, &mut draws, case, &steps, &tag);
         }
     }
 }
@@ -616,7 +620,8 @@ fn indexer_metal_tx_parity() {
             &[(0, 0, 260), (1, 0, 130)],
             &[(0, 260, 73), (1, 130, 35), (2, 0, 64)],
         ];
-        let entries = check_steps(&g, &settings, &dev, &mut draws, (heads, dim, tol), &steps, &tag);
+        let case = (heads, dim, tol);
+        let entries = check_steps(&g, &settings, &dev, &mut draws, case, &steps, &tag);
         let tx = entries.iter().all(|e| e.starts_with("idx_tx"));
         assert!(!dev.platform.limits.tensor_ops || tx);
     }

@@ -42,7 +42,7 @@ fn check_rows(raw: &[u8], buf: &[u8], count: usize, shift: usize) {
 
 #[test]
 #[expect(clippy::disallowed_methods, reason = "scratch file in OS temp dir")]
-fn batch_multi_round_fidelity() {
+fn multi_round_fidelity() {
     let path = std::env::temp_dir().join(format!("tessera-up-batch-{}", std::process::id()));
     let raw: Vec<u8> = (0..FILE_ROWS * ROW_BYTES)
         .map(|i| ((i * 29 + 11) % 251) as u8)

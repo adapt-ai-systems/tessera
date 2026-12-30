@@ -12,19 +12,19 @@ pub(crate) const TYPE_BF16: u32 = 30;
 pub(crate) const TYPE_NVFP4: u32 = 40;
 
 #[inline]
-pub(crate) fn bf16_to_f32(bits: u16) -> f32 {
+pub fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
 #[inline]
-pub(crate) fn f32_to_bf16(x: f32) -> u16 {
+pub fn f32_to_bf16(x: f32) -> u16 {
     let bits = x.to_bits();
     let lsb = (bits >> 16) & 1;
     (bits.wrapping_add(0x7fff + lsb) >> 16) as u16
 }
 
 #[inline]
-pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+pub fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits >> 15) << 31;
     let exp = u32::from((bits >> 10) & 0x1f);
     let mant = u32::from(bits & 0x03ff);
@@ -72,7 +72,7 @@ pub(crate) fn f32_to_f16(x: f32) -> u16 {
 }
 
 #[inline]
-pub(crate) fn fp8_to_f32(b: u8) -> f32 {
+pub fn fp8_to_f32(b: u8) -> f32 {
     let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
     let exp = ((b >> 3) & 0x0f) as i32;
     let mant = (b & 0x07) as f32;
@@ -255,7 +255,7 @@ pub(crate) fn pack_bf16_nvfp4(
 
 /// Quantizes F32 rows into AX8860P NVFP4 weight and scale slabs.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn pack_f32_nvfp4(
+pub fn pack_f32_nvfp4(
     src: &[f32],
     rows: usize,
     k: usize,

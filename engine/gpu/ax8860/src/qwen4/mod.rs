@@ -12,10 +12,10 @@ mod gdn;
 pub mod gguf;
 #[cfg(feature = "ax8860")]
 mod loader;
-mod math;
+pub mod math;
 #[cfg(target_arch = "aarch64")]
 mod neon;
-mod pool;
+pub mod pool;
 #[cfg(feature = "ax8860")]
 mod qsa;
 pub mod target;

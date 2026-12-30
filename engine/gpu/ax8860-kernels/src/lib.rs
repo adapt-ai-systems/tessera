@@ -2,11 +2,19 @@
 
 /// Top-level Qwen4 resident kernel source.
 pub const QWEN4_RESIDENT: &str = include_str!("qwen4_resident.kernel");
+/// Top-level GLM-5.3 resident kernel source.
+pub const GLM53_RESIDENT: &str = include_str!("glm53_resident.kernel");
+/// Top-level GLM-5.3 resident C2C kernel source.
+pub const GLM53_RESIDENT_C2C: &str = include_str!("glm53_resident_c2c.kernel");
 
 /// Resolves an included or called kernel file by name.
 pub fn read_kernel(name: &str) -> Result<String, String> {
     let text = match name {
         "qwen4_resident.kernel" => QWEN4_RESIDENT,
+        "glm53_resident.kernel" => GLM53_RESIDENT,
+        "glm53_resident_c2c.kernel" => GLM53_RESIDENT_C2C,
+        "c2c_all_reduce_halving.kernel" => include_str!("c2c_all_reduce_halving.kernel"),
+        "c2c_pairs.kernel" => include_str!("c2c_pairs.kernel"),
         "expert_slots_nvfp4.kernel" => include_str!("expert_slots_nvfp4.kernel"),
         "hyper_mix_nvfp4.kernel" => include_str!("hyper_mix_nvfp4.kernel"),
         "hyper_step_nvfp4.kernel" => include_str!("hyper_step_nvfp4.kernel"),

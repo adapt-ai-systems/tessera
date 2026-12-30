@@ -1,0 +1,39 @@
+# Resident doorbell command table for GLM-5.3 NVFP4 with 4-chip NeuLink C2C all-reduce.
+kernel glm53_resident_c2c
+
+param n_cores = 4 in [1, 4]
+param batch = 1 in 1..=512
+param hidden = 6144 in 512..=1048576 step 512
+param q_a_kv_a_out = 3072 in 512..=1048576 step 512
+param q_latent = 2048 in 512..=1048576 step 512
+param q_tp4 = 4096 in 512..=1048576 step 512
+param o_tp4_in = 4096 in 512..=1048576 step 512
+param dense_inner = 4096 in 512..=1048576 step 512
+param dense_joined = 1 in [1, 2, 4]
+param dense_buffers = 1 in 1..=1024
+param moe_inner = 512 in 512..=1048576 step 512
+param moe_gate_up_buffers = 4 in 1..=1024
+param moe_down_buffers = 4 in 1..=1024
+param experts = 16 in 1..=256
+param vocab_chunk = 9728 in 512..=1048576 step 512
+param rounds = 2 in 1..=8
+param rank = 0 in 0..=(1 << rounds) - 1
+param channels = 2 in 1..=2
+param compressed = 0 in [0, 1]
+param code_bytes = 1351680 in 65536..=4194304
+
+cores n_cores
+program_bytes code_bytes
+compress compressed
+
+let ar_width = batch * hidden / (channels << rounds)
+
+resident {
+    run q_a_kv_a = "product_nvfp4.kernel" (n_cores, batch, inputs = hidden, outputs = q_a_kv_a_out)
+    run q_b_tp4 = "product_nvfp4.kernel" (n_cores, batch, inputs = q_latent, outputs = q_tp4)
+    run o_proj_tp4 = "product_nvfp4.kernel" (n_cores, batch, inputs = o_tp4_in, outputs = hidden)
+    run dense_mlp_tp4 = "gated_block_nvfp4.kernel" (n_cores, batch, inputs = hidden, inner = dense_inner, joined = dense_joined, buffers = dense_buffers)
+    run moe_experts_tp4 = "expert_slots_nvfp4.kernel" (n_cores, batch, hidden = hidden, inner = moe_inner, experts = experts, gate_up_buffers = moe_gate_up_buffers, down_buffers = moe_down_buffers)
+    run lm_head_tp4 = "product_nvfp4.kernel" (n_cores, batch, inputs = hidden, outputs = vocab_chunk)
+    run all_reduce_hid = "c2c_all_reduce_halving.kernel" (n_cores = n_cores, rounds = rounds, rank = rank, channels = channels, lines = 1, width = ar_width)
+}

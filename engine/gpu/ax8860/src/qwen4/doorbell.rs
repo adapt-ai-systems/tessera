@@ -42,12 +42,12 @@ pub(crate) fn resident_source() -> &'static str {
 }
 
 /// Parses a resident kernel source with embedded includes.
-pub(crate) fn parse_resident(src: &str) -> Result<ax_tinyc::compile::Source, String> {
+pub fn parse_resident(src: &str) -> Result<ax_tinyc::compile::Source, String> {
     ax_tinyc::compile::Source::with_files(src, &tessera_ax8860_kernels::read_kernel)
 }
 
 /// Compiles kernel source and extracts its raw `.neu` payload.
-pub(crate) fn compile_neu(src: &str, defs: &[&str]) -> Result<Vec<u8>, String> {
+pub fn compile_neu(src: &str, defs: &[&str]) -> Result<Vec<u8>, String> {
     let parsed = parse_resident(src)?;
     let module = parsed.module(defs)?;
     let axmodel = ax_tinyc::asm::write_axmodel(&module)?;
@@ -56,7 +56,7 @@ pub(crate) fn compile_neu(src: &str, defs: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 #[inline(always)]
-pub(crate) fn encode_addr(phy: u64) -> [i32; 2] {
+pub fn encode_addr(phy: u64) -> [i32; 2] {
     if phy == 0 {
         return [0, 0];
     }
@@ -95,7 +95,7 @@ pub(crate) fn qsa_flags(
 
 /// Maps `n_unique` experts to 3-segment bitmask and ascending slots.
 #[inline]
-pub(crate) fn select_slots(n_unique: usize, max_blocks: usize) -> (u32, [usize; B32_SLOTS], usize) {
+pub fn select_slots(n_unique: usize, max_blocks: usize) -> (u32, [usize; B32_SLOTS], usize) {
     let (a, b, c) = (n_unique % 8, (n_unique % 32) / 8, n_unique / 32);
     assert!(
         n_unique >= 1 && c <= max_blocks,
@@ -130,13 +130,13 @@ pub(crate) fn select_slots(n_unique: usize, max_blocks: usize) -> (u32, [usize; 
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct CmdLayout {
-    pub(crate) select: Vec<usize>,
-    pub(crate) table: usize,
-    pub(crate) rows: usize,
-    pub(crate) n_tensors: usize,
-    pub(crate) flag_word: Option<usize>,
-    pub(crate) flag_count: usize,
+pub struct CmdLayout {
+    pub select: Vec<usize>,
+    pub table: usize,
+    pub rows: usize,
+    pub n_tensors: usize,
+    pub flag_word: Option<usize>,
+    pub flag_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -298,11 +298,11 @@ impl Default for ResidentKnobs {
 }
 
 #[cfg(feature = "ax8860")]
-pub(crate) struct CmmBuf {
+pub struct CmmBuf {
     ctx: Context,
-    pub(crate) vir: u64,
-    pub(crate) phy: u64,
-    pub(crate) size: usize,
+    pub vir: u64,
+    pub phy: u64,
+    pub size: usize,
 }
 
 #[cfg(feature = "ax8860")]
@@ -312,7 +312,7 @@ unsafe impl Sync for CmmBuf {}
 
 #[cfg(feature = "ax8860")]
 impl CmmBuf {
-    pub(crate) fn alloc_cached(ctx: &Context, size: usize) -> Result<Self, String> {
+    pub fn alloc_cached(ctx: &Context, size: usize) -> Result<Self, String> {
         let alloc_sz = size.max(64);
         let vir = ctx
             .alloc_cached(alloc_sz)
@@ -326,7 +326,7 @@ impl CmmBuf {
         })
     }
 
-    pub(crate) fn alloc_uncached(ctx: &Context, size: usize) -> Result<Self, String> {
+    pub fn alloc_uncached(ctx: &Context, size: usize) -> Result<Self, String> {
         let alloc_sz = size.max(64);
         let vir = ctx
             .alloc(alloc_sz)
@@ -341,32 +341,32 @@ impl CmmBuf {
     }
 
     #[inline]
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.vir as *mut u8, self.size) }
     }
 
     #[inline]
-    pub(crate) fn as_u16_mut(&mut self, count: usize) -> &mut [u16] {
+    pub fn as_u16_mut(&mut self, count: usize) -> &mut [u16] {
         debug_assert!(count * 2 <= self.size);
         unsafe { std::slice::from_raw_parts_mut(self.vir as *mut u16, count) }
     }
 
     #[inline]
-    pub(crate) fn flush(&self) -> Result<(), String> {
+    pub fn flush(&self) -> Result<(), String> {
         self.ctx
             .flush_cache(self.vir, self.size)
             .map_err(|e| format!("flush: {e}"))
     }
 
     #[inline]
-    pub(crate) fn invalidate(&self) -> Result<(), String> {
+    pub fn invalidate(&self) -> Result<(), String> {
         self.ctx
             .invalidate_cache(self.vir, self.size)
             .map_err(|e| format!("invalidate: {e}"))
     }
 
     #[inline]
-    pub(crate) fn inval_fast(&self, len: usize) -> Result<(), String> {
+    pub fn inval_fast(&self, len: usize) -> Result<(), String> {
         let n = len.min(self.size);
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         {
@@ -391,7 +391,7 @@ impl Drop for CmmBuf {
 }
 
 #[cfg(feature = "ax8860")]
-pub(crate) fn write_table(buf: &mut CmmBuf, addrs: &[u64]) -> Result<(), String> {
+pub fn write_table(buf: &mut CmmBuf, addrs: &[u64]) -> Result<(), String> {
     let n_rows = (buf.size / 8).max(addrs.len());
     let words = unsafe { std::slice::from_raw_parts_mut(buf.vir as *mut i32, n_rows * 2) };
     words.fill(0);

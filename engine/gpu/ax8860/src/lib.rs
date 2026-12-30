@@ -24,3 +24,8 @@ mod runner;
 pub mod transcode;
 #[cfg(test)]
 mod transcode_test;
+
+#[cfg(feature = "ax8860")]
+pub use tessera_gpukit::ax8860 as gpukit;
+#[cfg(feature = "ax8860")]
+pub use tessera_gpukit::device::Device;

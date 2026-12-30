@@ -1,10 +1,20 @@
-//! Embedded Neutron v7 model kernel sources for AX8860P.
+//! Bundled AX8860P model kernel sources.
 
-/// Top-level Qwen4 resident kernel source.
+mod c2c;
+mod ds41;
+
+/// Qwen4 resident doorbell kernel source.
 pub const QWEN4_RESIDENT: &str = include_str!("qwen4_resident.kernel");
+/// DeepSeek-V4.1-Flash single-chip turbo resident kernel source.
+pub const DS41_TURBO: &str = ds41::DS41_TURBO;
+/// DeepSeek-V4.1-Flash 4-chip C2C turbo resident kernel source.
+pub const DS41_TURBO_C2C: &str = ds41::DS41_TURBO_C2C;
 
 /// Resolves an included or called kernel file by name.
 pub fn read_kernel(name: &str) -> Result<String, String> {
+    if let Some(text) = ds41::read_ds41(name).or_else(|| c2c::read_c2c(name)) {
+        return Ok(text.to_owned());
+    }
     let text = match name {
         "qwen4_resident.kernel" => QWEN4_RESIDENT,
         "expert_slots_nvfp4.kernel" => include_str!("expert_slots_nvfp4.kernel"),

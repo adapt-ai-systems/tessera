@@ -12,19 +12,19 @@ pub(crate) const TYPE_BF16: u32 = 30;
 pub(crate) const TYPE_NVFP4: u32 = 40;
 
 #[inline]
-pub(crate) fn bf16_to_f32(bits: u16) -> f32 {
+pub fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
 #[inline]
-pub(crate) fn f32_to_bf16(x: f32) -> u16 {
+pub fn f32_to_bf16(x: f32) -> u16 {
     let bits = x.to_bits();
     let lsb = (bits >> 16) & 1;
     (bits.wrapping_add(0x7fff + lsb) >> 16) as u16
 }
 
 #[inline]
-pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+pub fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits >> 15) << 31;
     let exp = u32::from((bits >> 10) & 0x1f);
     let mant = u32::from(bits & 0x03ff);
@@ -72,7 +72,7 @@ pub(crate) fn f32_to_f16(x: f32) -> u16 {
 }
 
 #[inline]
-pub(crate) fn fp8_to_f32(b: u8) -> f32 {
+pub fn fp8_to_f32(b: u8) -> f32 {
     let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
     let exp = ((b >> 3) & 0x0f) as i32;
     let mant = (b & 0x07) as f32;
@@ -90,7 +90,7 @@ pub(crate) fn fp8_to_f32(b: u8) -> f32 {
 }
 
 #[inline]
-pub(crate) fn f32_to_fp8(x: f32) -> u8 {
+pub fn f32_to_fp8(x: f32) -> u8 {
     if x.is_nan() || x <= 0.0 {
         return 0;
     }
@@ -122,7 +122,7 @@ pub(crate) fn f32_to_fp8(x: f32) -> u8 {
 }
 
 #[inline]
-pub(crate) fn quant_fp4(v: f32) -> u8 {
+pub fn quant_fp4(v: f32) -> u8 {
     let sign = if v < 0.0 { 8u8 } else { 0u8 };
     let a = v.abs();
     let mag = if a < 0.25 {
@@ -253,9 +253,59 @@ pub(crate) fn pack_bf16_nvfp4(
     }
 }
 
+/// Quantizes F32 rows into AX8860P OCP MXFP8 slabs.
+pub fn pack_f32_mxfp8(
+    mat: &[f32],
+    nr: usize,
+    nc: usize,
+    pad_rows: usize,
+    pad_k: usize,
+    w_out: &mut [u8],
+    s_out: &mut [u8],
+) {
+    let k_groups = pad_k / 16;
+    w_out[..pad_rows * pad_k].fill(0);
+    s_out[..pad_rows * k_groups].fill(0x7f);
+    for r in 0..nr {
+        let tile = r / 128;
+        let o = r % 128;
+        let src = &mat[r * nc..(r + 1) * nc];
+        let w_row = &mut w_out[r * pad_k..(r + 1) * pad_k];
+        let n_grp = nc.div_ceil(16);
+        for kb in 0..n_grp {
+            let c0 = kb * 16;
+            let c1 = (c0 + 16).min(nc);
+            let mut amax = 0.0f32;
+            for &v in &src[c0..c1] {
+                amax = amax.max(v.abs());
+            }
+            if amax == 0.0 {
+                continue;
+            }
+            let need = amax / 448.0;
+            let bits = need.to_bits();
+            let mut exp = ((bits >> 23) & 0xff) as i32 - 127;
+            if (bits & 0x007f_ffff) != 0 {
+                exp += 1;
+            }
+            let eb = (exp + 127).clamp(1, 254) as u8;
+            let inv = 1.0 / f32::from_bits(u32::from(eb) << 23);
+            s_out[(tile * k_groups + kb) * 128 + o] = eb;
+            for c in c0..c1 {
+                let v = src[c] * inv;
+                w_row[c] = if v < 0.0 {
+                    0x80 | f32_to_fp8(-v)
+                } else {
+                    f32_to_fp8(v)
+                };
+            }
+        }
+    }
+}
+
 /// Quantizes F32 rows into AX8860P NVFP4 weight and scale slabs.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn pack_f32_nvfp4(
+pub fn pack_f32_nvfp4(
     src: &[f32],
     rows: usize,
     k: usize,

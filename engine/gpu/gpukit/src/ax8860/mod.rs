@@ -9,8 +9,8 @@ use crate::device::{Caches, Device};
 use crate::launch::{Bound, KernelArgs, Launch};
 use crate::{Error, Limits, Platform, platform::Asked};
 use runtime::{
-    Api, AxNpuIoBuf, AxNpuStreamId, AxNpuTask, AxNpuTaskAttr, CmmBlock, CmmMap, CompletionToken,
-    check, err, need, raw_alloc, resolve_cmm,
+    Api, AxNpuIoBuf, AxNpuRemoteAddr, AxNpuStreamId, AxNpuTask, AxNpuTaskAttr, CmmBlock, CmmMap,
+    CompletionToken, check, err, need, raw_alloc, resolve_cmm,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -102,6 +102,56 @@ impl Drop for State {
         let _ = self.drain(true);
         if self.zero.0 != 0 {
             let _ = unsafe { (self.api.free)(self.zero.1, self.zero.0 as *mut c_void) };
+        }
+    }
+}
+
+/// Owned NeuLink signal block released on drop.
+pub struct SignalBlock {
+    ctx: Context,
+    attr: u64,
+    start_id: u32,
+    phy: u64,
+    count: u32,
+}
+
+impl SignalBlock {
+    pub fn start_id(&self) -> u32 {
+        self.start_id
+    }
+    pub fn phy(&self) -> u64 {
+        self.phy
+    }
+    pub fn clear(&self) -> Result<(), Error> {
+        self.ctx.clear_signals(self.start_id, self.count)
+    }
+}
+
+impl Drop for SignalBlock {
+    fn drop(&mut self) {
+        if let Some(rel) = self.ctx.0.api.release_signal {
+            let _ = unsafe { rel(&self.attr, self.phy, self.count) };
+        }
+    }
+}
+
+/// Owned C2C remote mapping unmapped on drop.
+pub struct RemoteMap {
+    ctx: Context,
+    req: AxNpuRemoteAddr,
+    mapped_phy: u64,
+}
+
+impl RemoteMap {
+    pub fn mapped_phy(&self) -> u64 {
+        self.mapped_phy
+    }
+}
+
+impl Drop for RemoteMap {
+    fn drop(&mut self) {
+        if let Some(unmap) = self.ctx.0.api.munmap_remote {
+            let _ = unsafe { unmap(&self.req, self.mapped_phy) };
         }
     }
 }
@@ -222,6 +272,74 @@ impl Context {
     /// Physical address of a buffer from `Device::alloc`.
     pub fn phys_addr(&self, vir: u64) -> Result<u64, Error> {
         Ok(self.resolve_span(vir, 0)?.0)
+    }
+    /// Allocates contiguous NeuLink `nlsm` signal slots.
+    pub fn alloc_signals(&self, count: u32) -> Result<SignalBlock, Error> {
+        need(count > 0, "signal count zero")?;
+        let f = self
+            .0
+            .api
+            .alloc_signal
+            .ok_or_else(|| err("Alloc_signal unavailable"))?;
+        let (attr, mut start_id, mut phy) = (0u64, 0u32, 0u64);
+        check(
+            unsafe { f(&attr, count, 0, &mut start_id, &mut phy) },
+            "Alloc_signal",
+        )?;
+        Ok(SignalBlock {
+            ctx: self.clone(),
+            attr,
+            start_id,
+            phy,
+            count,
+        })
+    }
+    /// Clears a contiguous range of NeuLink signal slots.
+    pub fn clear_signals(&self, start_id: u32, count: u32) -> Result<(), Error> {
+        if count == 0 {
+            return Ok(());
+        }
+        let f = self
+            .0
+            .api
+            .clear_signal
+            .ok_or_else(|| err("Clear_signal unavailable"))?;
+        let attr = 0u64;
+        check(unsafe { f(&attr, start_id, count) }, "Clear_signal")
+    }
+    /// Maps a peer physical span into local C2C address space.
+    pub fn mmap_remote(&self, chip_id: u32, phy: u64, size: u64) -> Result<RemoteMap, Error> {
+        let f = self
+            .0
+            .api
+            .mmap_remote
+            .ok_or_else(|| err("Mmap_remote unavailable"))?;
+        let req = AxNpuRemoteAddr {
+            phy,
+            size: size.max(4096),
+            chip_id,
+            _pad: 0,
+        };
+        let (mut mapped_phy, mut mapped_size) = (0u64, 0u64);
+        check(
+            unsafe { f(&req, &mut mapped_phy, &mut mapped_size) },
+            "Mmap_remote",
+        )?;
+        Ok(RemoteMap {
+            ctx: self.clone(),
+            req,
+            mapped_phy,
+        })
+    }
+    /// Encodes and loads a compiled `ax_tinyc` module.
+    pub fn load_module(&self, module: &ax_tinyc::asm::Module) -> Result<Kernel, Error> {
+        let c = ax_tinyc::asm::write_axmodel(module).map_err(err)?;
+        let s = ax_tinyc::axmodel::find_dot_neu_span(&c).map_err(err)?;
+        let mut shapes = ShapeMap::new();
+        for a in module.inputs.iter().chain(&module.outputs) {
+            shapes.insert(a.name.clone(), a.shape.iter().map(|&d| d as i32).collect());
+        }
+        self.load_neu_shaped(&c[s.offset..s.offset + s.len], Some(&shapes))
     }
     /// Load a raw `.neu` FlatBuffer directly into `libax_interpreter.so`.
     pub fn load_neu(&self, neu: &[u8]) -> Result<Kernel, Error> {
@@ -410,13 +528,7 @@ impl Device for Context {
     }
     fn compile(&self, source: &str, _entry: &str) -> Result<Self::Kernel, Error> {
         let m = ax_tinyc::asm::parse(source).map_err(err)?;
-        let c = ax_tinyc::asm::write_axmodel(&m).map_err(err)?;
-        let s = ax_tinyc::axmodel::find_dot_neu_span(&c).map_err(err)?;
-        let mut shapes = ShapeMap::new();
-        for a in m.inputs.iter().chain(&m.outputs) {
-            shapes.insert(a.name.clone(), a.shape.iter().map(|&d| d as i32).collect());
-        }
-        self.load_neu_shaped(&c[s.offset..s.offset + s.len], Some(&shapes))
+        self.load_module(&m)
     }
     fn finish(&self) -> Result<Option<f64>, Error> {
         self.0.drain(false).map(|()| None)

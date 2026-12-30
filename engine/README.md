@@ -24,6 +24,7 @@ and tokens.
 <tr><td>&emsp;<a href="engine/forward">forward/</a></td><td>tessera-engine-forward</td><td>Runs forward graphs and individual graph steps</td></tr>
 <tr><td colspan="3"><a href="gpu"><b>gpu/</b></a></td></tr>
 <tr><td>&emsp;<a href="gpu/ax8860">ax8860/</a></td><td>tessera-ax8860</td><td>AX8860P NPU codebooks, LUT transcoders, dispatch planner, and runners</td></tr>
+<tr><td>&emsp;<a href="gpu/ax8860-ds41">ax8860-ds41/</a></td><td>tessera-ax8860-ds41</td><td>DeepSeek-V4.1-Flash 4-chip AX8860P resident C2C runner with DSpark MTP</td></tr>
 <tr><td>&emsp;<a href="gpu/ax8860-kernels">ax8860-kernels/</a></td><td>tessera-ax8860-kernels</td><td>Embedded AX8860P Neutron v7 model kernel sources</td></tr>
 <tr><td>&emsp;<a href="gpu/dl">dl/</a></td><td>tessera-dl</td><td>dlopen for the runtimes that load at run time</td></tr>
 <tr><td>&emsp;<a href="gpu/gpukit">gpukit/</a></td><td>tessera-gpukit</td><td>The GPU runtimes tessera loads at run time: pipelines and buffers</td></tr>

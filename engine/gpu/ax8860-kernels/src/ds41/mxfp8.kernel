@@ -1,0 +1,102 @@
+# Products with OCP MXFP8 weights (FP8 E4M3) and unit-ordered E8M0 scales.
+# `scales` has shape u8[outputs / 128, inputs / 16, 128] (one E8M0 scale per 16 inputs per output).
+def matmul_mxfp8(out, a, w, scales, batch, inputs, outputs, joined, buffers, sum_buffers) {
+    let products = outputs / cores / 128
+    let passes = inputs / 512
+    assert outputs % (128 * cores) == 0, "outputs must be a multiple of 128 for each core"
+    assert inputs % 512 == 0, "inputs must be a multiple of 512"
+    let use_j = (products % joined == 0) * (products >= 2 * joined)
+    let j = joined * use_j + (1 - use_j)
+
+    segment {
+        buffer x bf16[batch, inputs]
+        let part = div_ceil(batch, 2)
+        x[..part] = load a[..part] on sdma[1]
+        if batch > 1 {
+            x[part..] = load a[part..] on sdma[0]
+        }
+        let even = products % 2 == 0
+        let store_w = 256 * even + 128 * (1 - even)
+        let n_stores = products * 128 / store_w
+        buffer y[n_stores] bf16[batch, store_w]
+        let sum_rows = div_ceil(batch, 8) * 8
+        let n_sums = max(1, min(sum_buffers, (passes > 1) * products))
+        buffer sums[n_sums] fp32[sum_rows, 128]
+
+        let p_ring = min(passes, 4)
+        let set = bytes(fp8[j * 128, inputs]) + bytes(u8[j, inputs / 16, 128]) + j * p_ring * (512 + bytes(u8[32, 128]))
+        let sets = max(1, min(min(div_ceil(buffers, j), products / j), free / set))
+        buffer wb[sets] fp8[j * 128, inputs]
+        buffer sb[sets] u8[j, inputs / 16, 128]
+        buffer params[sets * j * p_ring] u8[512 + 32 * 128]
+
+        for p in 0..products {
+            let set_at = p / j % sets
+            let slot = p % j
+            let row = slot * 128
+            let first_p = core * products + p
+            let first = first_p * 128
+            if slot == 0 {
+                wb[set_at][:] = load w[first..+j * 128] on sdma[1 - p / j % 2]
+                sb[set_at][:] = load scales[first_p..+j] on sdma[1 - p / j % 2]
+            }
+            let unit = 3 - p % 4
+            for pass in 0..passes {
+                let at = (set_at * j + slot) * p_ring + pass % p_ring
+                params[at][:] = dau.add_zeros(sb[set_at][slot, 32 * pass..+32, :])
+                let xs = x[:, 512 * pass..+512]
+                let ws = wb[set_at][row..+128, 512 * pass..+512]
+                if passes == 1 {
+                    if store_w == 256 {
+                        y[p / 2][:, p % 2 * 128..+128] = conv.mxfp8(xs, ws, params[at]) on conv[unit]
+                    } else {
+                        y[p][:] = conv.mxfp8(xs, ws, params[at]) on conv[unit]
+                    }
+                }
+                if passes > 1 && pass == 0 {
+                    sums[p % n_sums][:] = conv.mxfp8.first(xs, ws, params[at]) on conv[unit]
+                }
+                if pass > 0 && pass < passes - 1 {
+                    sums[p % n_sums][:] = conv.mxfp8.middle(xs, ws, params[at]) on conv[unit]
+                }
+                if passes > 1 && pass == passes - 1 {
+                    if store_w == 256 {
+                        y[p / 2][:, p % 2 * 128..+128] = conv.mxfp8.last(xs, ws, params[at], sums[p % n_sums]) on conv[unit]
+                    } else {
+                        y[p][:] = conv.mxfp8.last(xs, ws, params[at], sums[p % n_sums]) on conv[unit]
+                    }
+                }
+            }
+        }
+        for t in 0..n_stores {
+            out[:, core * products * 128 + store_w * t..+store_w] = store y[t] on sdma[1 - t % 2]
+        }
+    }
+}
+
+# Single 128-output MXFP8 product using 768-input conv passes (`w` and `s` already in OCM).
+def product_mxfp8_128(out, x, w, s, batch, inputs, unit) {
+    let sum_rows = div_ceil(batch, 8) * 8
+    let most = 768
+    let passes = div_ceil(inputs, most)
+    buffer sums fp32[sum_rows, 128]
+    for pass in 0..passes {
+        let from = most * pass
+        let size = min(most, inputs - from)
+        params = dau.add_zeros(s[from / 16..+size / 16, :])
+        let xs = x[:, from..+size]
+        let ws = w[:, from..+size]
+        if passes == 1 {
+            out[:] = conv.mxfp8(xs, ws, params) on conv[unit]
+        }
+        if passes > 1 && pass == 0 {
+            sums[:] = conv.mxfp8.first(xs, ws, params) on conv[unit]
+        }
+        if pass > 0 && pass < passes - 1 {
+            sums[:] = conv.mxfp8.middle(xs, ws, params) on conv[unit]
+        }
+        if passes > 1 && pass == passes - 1 {
+            out[:] = conv.mxfp8.last(xs, ws, params, sums) on conv[unit]
+        }
+    }
+}

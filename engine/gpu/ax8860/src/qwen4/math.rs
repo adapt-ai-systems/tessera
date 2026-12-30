@@ -5,7 +5,7 @@ use super::gguf::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 use super::{attend_neon, neon};
 
 #[inline(always)]
-pub(crate) fn dsb_sy() {
+pub fn dsb_sy() {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!("dsb sy", options(nostack, preserves_flags));
@@ -47,7 +47,7 @@ pub(crate) unsafe fn inval_range(ptr: *const u8, len: usize) {
 }
 
 #[inline(always)]
-pub(crate) fn fast_exp(x: f32) -> f32 {
+pub fn fast_exp(x: f32) -> f32 {
     let xc = x.clamp(-87.3, 88.7);
     let n = (xc * std::f32::consts::LOG2_E).round();
     let f = xc - n * std::f32::consts::LN_2;
@@ -57,17 +57,17 @@ pub(crate) fn fast_exp(x: f32) -> f32 {
 }
 
 #[inline(always)]
-pub(crate) fn sigmoid(x: f32) -> f32 {
+pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + fast_exp(-x))
 }
 
 #[inline(always)]
-pub(crate) fn silu(x: f32) -> f32 {
+pub fn silu(x: f32) -> f32 {
     x / (1.0 + fast_exp(-x))
 }
 
 #[inline(always)]
-pub(crate) fn signed_sqrt(x: f32) -> f32 {
+pub fn signed_sqrt(x: f32) -> f32 {
     match x == 0.0 {
         true => 0.0,
         false => x.signum() * x.abs().max(1e-6).sqrt(),
@@ -102,7 +102,7 @@ fn dot_scalar<A: Copy, B: Copy>(
 macro_rules! dot_fn {
     ($name:ident, $a:ty, $b:ty, $fa:expr, $fb:expr) => {
         #[inline]
-        pub(crate) fn $name(a: &[$a], b: &[$b]) -> f32 {
+        pub fn $name(a: &[$a], b: &[$b]) -> f32 {
             #[cfg(target_arch = "aarch64")]
             {
                 unsafe { neon::$name(a, b) }
@@ -118,7 +118,7 @@ dot_fn!(dot_bf16_f32, u16, f32, bf16_to_f32, |v| v);
 dot_fn!(dot_bf16, u16, u16, bf16_to_f32, bf16_to_f32);
 
 #[inline]
-pub(crate) fn axpy_bf16(dst: &mut [f32], src: &[u16], alpha: f32) {
+pub fn axpy_bf16(dst: &mut [f32], src: &[u16], alpha: f32) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         neon::axpy_bf16(dst, src, alpha);
@@ -147,7 +147,7 @@ pub(crate) fn axpy_sumsq(dst: &mut [f32], src: &[u16], alpha: f32) -> f32 {
 }
 
 #[inline]
-pub(crate) fn bf16_to_f32_slice(src: &[u16], dst: &mut [f32]) {
+pub fn bf16_to_f32_slice(src: &[u16], dst: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         neon::bf16_to_f32_slice(src, dst);
@@ -159,7 +159,7 @@ pub(crate) fn bf16_to_f32_slice(src: &[u16], dst: &mut [f32]) {
 }
 
 #[inline]
-pub(crate) fn f32_to_bf16_slice(src: &[f32], dst: &mut [u16]) {
+pub fn f32_to_bf16_slice(src: &[f32], dst: &mut [u16]) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         neon::f32_to_bf16_slice(src, dst);
@@ -379,7 +379,7 @@ pub(crate) fn top16_bf16(logits: &[u16], row_start: usize, slot_top: &mut [(u32,
 }
 
 #[inline]
-pub(crate) fn argmax_bf16(logits: &[u16], row_start: usize, best_id: &mut u32, best_val: &mut f32) {
+pub fn argmax_bf16(logits: &[u16], row_start: usize, best_id: &mut u32, best_val: &mut f32) {
     #[cfg(target_arch = "aarch64")]
     {
         unsafe { neon::argmax_bf16(logits, row_start, best_id, best_val) };

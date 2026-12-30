@@ -1,0 +1,10 @@
+# Pair-exchange signal helpers for power-of-two chip rings.
+
+signal ready[channels * rounds]
+signal done[channels * rounds]
+
+def meet(signals, index, peer) {
+    post signals[index]@peer = 1
+    await signals[index] >= 1
+    post signals[index] = 0
+}

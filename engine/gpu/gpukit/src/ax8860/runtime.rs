@@ -34,6 +34,22 @@ pub(super) struct AxNpuTaskAttr(pub u32, pub u32, pub AxNpuStreamId, pub u32);
 pub(super) type AllocFn =
     unsafe extern "C" fn(*mut u64, *mut Ptr, u64, u32, *const c_char) -> c_int;
 pub(super) type CacheFn = unsafe extern "C" fn(u64, Ptr, u64) -> c_int;
+pub(super) type AllocSigFn =
+    unsafe extern "C" fn(*const u64, u32, u16, *mut u32, *mut u64) -> c_int;
+pub(super) type ClearSigFn = unsafe extern "C" fn(*const u64, u32, u32) -> c_int;
+pub(super) type RelSigFn = unsafe extern "C" fn(*const u64, u64, u32) -> c_int;
+pub(super) type MmapRemFn =
+    unsafe extern "C" fn(*const AxNpuRemoteAddr, *mut u64, *mut u64) -> c_int;
+pub(super) type MunmapRemFn = unsafe extern "C" fn(*const AxNpuRemoteAddr, u64) -> c_int;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct AxNpuRemoteAddr {
+    pub phy: u64,
+    pub size: u64,
+    pub chip_id: u32,
+    pub _pad: u32,
+}
 
 pub(super) fn err(msg: impl Into<String>) -> Error {
     Error::Ax8860(msg.into())
@@ -126,6 +142,11 @@ pub(super) struct Api {
     pub destroy_stream: unsafe extern "C" fn(*const AxNpuStreamId) -> c_int,
     pub create_task: TaskFn,
     pub cancel_task: U32Fn,
+    pub alloc_signal: Option<AllocSigFn>,
+    pub clear_signal: Option<ClearSigFn>,
+    pub release_signal: Option<RelSigFn>,
+    pub mmap_remote: Option<MmapRemFn>,
+    pub munmap_remote: Option<MunmapRemFn>,
 }
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
@@ -164,6 +185,11 @@ impl Api {
                 destroy_stream: i.function("AX_NPU_Destroy_stream")?,
                 create_task: i.function("AX_NPU_Create_task")?,
                 cancel_task: i.function("AX_NPU_Cancel_task")?,
+                alloc_signal: i.function("AX_NPU_Alloc_signal").ok(),
+                clear_signal: i.function("AX_NPU_Clear_signal").ok(),
+                release_signal: i.function("AX_NPU_Release_signal").ok(),
+                mmap_remote: i.function("AX_NPU_Mmap_remote").ok(),
+                munmap_remote: i.function("AX_NPU_Munmap_remote").ok(),
             })
         }
     }

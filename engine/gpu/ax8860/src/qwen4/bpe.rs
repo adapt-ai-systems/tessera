@@ -3,7 +3,7 @@
 use super::gguf::{GgufFile, GgufVal};
 use std::collections::HashMap;
 
-fn byte_tables() -> ([char; 256], HashMap<char, u8>) {
+pub fn byte_tables() -> ([char; 256], HashMap<char, u8>) {
     let mut bs: Vec<u8> = Vec::with_capacity(256);
     bs.extend(b'!'..=b'~');
     bs.extend(0xA1u8..=0xACu8);

@@ -68,13 +68,13 @@ fn pin_thread(cpu: usize) {
 #[cfg(not(target_os = "linux"))]
 fn pin_thread(_cpu: usize) {}
 
-pub(crate) struct ThreadPool {
+pub struct ThreadPool {
     shared: Arc<Shared>,
     handles: Vec<JoinHandle<()>>,
 }
 
 impl ThreadPool {
-    pub(crate) fn new(n_threads: usize) -> Self {
+    pub fn new(n_threads: usize) -> Self {
         let n = n_threads.max(1);
         if n > 1 {
             pin_thread(0);
@@ -133,7 +133,7 @@ impl ThreadPool {
     }
 
     #[inline]
-    pub(crate) fn parallel_n<F: Fn(usize, usize) + Sync>(&self, active: usize, f: F) {
+    pub fn parallel_n<F: Fn(usize, usize) + Sync>(&self, active: usize, f: F) {
         let act = active.min(self.shared.n_threads).max(1);
         if act <= 1 || self.shared.n_threads <= 1 {
             f(0, 1);
@@ -162,7 +162,7 @@ impl ThreadPool {
     }
 
     #[inline]
-    pub(crate) fn parallel<F: Fn(usize, usize) + Sync>(&self, f: F) {
+    pub fn parallel<F: Fn(usize, usize) + Sync>(&self, f: F) {
         self.parallel_n(self.shared.n_threads, f);
     }
 }

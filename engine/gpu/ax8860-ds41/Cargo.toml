@@ -1,0 +1,21 @@
+[package]
+name = "tessera-ax8860-ds41"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "DeepSeek-V4.1-Flash 4-chip AX8860P resident C2C runner with DSpark MTP"
+
+[features]
+default = []
+ax8860 = ["tessera-ax8860/ax8860"]
+
+[dependencies]
+ax_tinyc = { package = "open-ax8860-tinyc", version = "0.7.0" }
+libc = "0.2"
+serde_json = "1"
+tessera-ax8860 = { workspace = true }
+tessera-ax8860-kernels = { workspace = true }
+
+[dev-dependencies]
+ax_sim = { package = "open-ax8860-sim", version = "0.7.0" }

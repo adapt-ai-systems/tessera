@@ -1,0 +1,113 @@
+# Fused attention output projection: inverse RoPE + grouped MXFP8 `wo_a` + MXFP8 `wo_b`
+# + optional 4-chip NeuLink C2C halving-doubling all-reduce.
+# Supports both `groups % cores == 0` and `cores % groups == 0` (e.g. DS4.1 TP=4: `groups = 2, cores = 4`).
+kernel ds41_attention_out
+
+param n_cores = 4 in [1, 2, 4]
+param batch = 1 in 1..=1024
+param heads = 16 in 1..=1024
+param width = 512 in 64..=4096 step 64
+param rotary = 64 in 32..=128 step 32
+param groups = 2 in 1..=1024
+param rank_of_group = 1024 in 128..=8192 step 128
+param outputs = 5120 in 256..=1048576 step 256
+param early = 4 in 0..=1024
+param rounds = 2 in 0..=8
+param rank = 0 in 0..=(1 << rounds) - 1
+param channels = 2 in 1..=2
+
+cores n_cores
+
+let heads_per_group = heads / groups
+let group_inputs = heads_per_group * width
+let middles = groups * rank_of_group
+let parts = channels << rounds
+assert heads % groups == 0, "heads must be a multiple of groups"
+assert middles % (cores * 128) == 0, "middles must be a multiple of cores * 128"
+assert outputs % (cores * 128) == 0, "outputs must be a multiple of cores * 128"
+assert cores % groups == 0 || groups % cores == 0, "groups and cores must divide evenly"
+assert batch * outputs % (parts * 16) == 0, "the chips cannot divide the output into full beats"
+
+input x bf16[batch, heads * width]
+input cosines fp32[batch, rotary]
+input sines fp32[batch, rotary]
+input swap bf16[128, rotary]
+input wa fp8[middles, group_inputs]
+input sa u8[middles / 128, group_inputs / 16, 128]
+input wb fp8[outputs, middles]
+input sb u8[outputs / 128, middles / 16, 128]
+output out bf16[batch, outputs]
+output middle bf16[batch, middles]
+
+include "mxfp8.kernel"
+if rounds > 0 {
+    chip rank
+    include "c2c_halving.kernel"
+}
+
+const unity = conv.scale(1.0)
+
+let own_a = middles / cores / 128
+let own_b = outputs / cores / 128
+let core_groups = max(1, groups / cores)
+let core_heads = core_groups * heads_per_group
+let first_group = core * groups / cores
+
+def load_b(p) {
+    b_w[p][:] = load wb[(core * own_b + p) * 128..+128, :] on sdma[p % 2]
+    b_s[p][:] = load sb[core * own_b + p] on sdma[p % 2]
+}
+
+segment {
+    one = load unity
+    change = load swap on sdma[1]
+    c = load cosines on sdma[1]
+    s = load sines on sdma[1]
+    z = load x[:, first_group * group_inputs..+core_groups * group_inputs] on sdma[0]
+    buffer a_w[own_a] fp8[128, group_inputs]
+    buffer a_s[own_a] u8[group_inputs / 16, 128]
+    keep buffer b_w[own_b] fp8[128, middles]
+    keep buffer b_s[own_b] u8[middles / 16, 128]
+    for p in 0..own_a {
+        a_w[p][:] = load wa[(core * own_a + p) * 128..+128, :] on sdma[p % 2]
+        a_s[p][:] = load sa[core * own_a + p] on sdma[p % 2]
+    }
+    for h in 0..core_heads {
+        let tail = z[:, h * width + width - rotary..+rotary]
+        buffer swapped bf16[batch, 128]
+        buffer turned fp32[batch, rotary]
+        swapped[:] = conv.bf16(tail, change, one) on conv[h % 4]
+        turned[:] = teng.mul(tail, c) on teng[h % 4]
+        tail[:] = teng.mul_add(swapped[:, ..rotary], s, turned) on teng[h % 4]
+    }
+    buffer m bf16[batch, own_a * 128]
+    for p in 0..own_a {
+        let local_g = (core * own_a + p) / (rank_of_group / 128) - first_group
+        product_mxfp8_128(m[:, p * 128..+128], z[:, local_g * group_inputs..+group_inputs], a_w[p], a_s[p], batch, group_inputs, p % 4)
+    }
+    for p in 0..min(early, own_b) {
+        load_b(p)
+    }
+    middle[:, core * own_a * 128..+own_a * 128] = store m
+}
+
+segment {
+    if cores > 1 {
+        exchange
+    }
+    all = load middle
+    for p in min(early, own_b)..own_b {
+        load_b(p)
+    }
+    buffer y[own_b] bf16[batch, 128]
+    for p in 0..own_b {
+        product_mxfp8_128(y[p], all, b_w[p], b_s[p], batch, middles, p % 4)
+    }
+    for p in 0..own_b {
+        out[:, (core * own_b + p) * 128..+128] = store y[p] on sdma[p % 2]
+    }
+}
+
+if rounds > 0 {
+    all_reduce(bf16[parts, 1, batch * outputs / parts] of out)
+}

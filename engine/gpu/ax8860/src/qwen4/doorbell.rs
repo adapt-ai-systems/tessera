@@ -3,7 +3,7 @@
 #[cfg(feature = "ax8860")]
 use super::math::dsb_sy;
 #[cfg(all(feature = "ax8860", target_arch = "aarch64", target_os = "linux"))]
-use super::math::inval_range;
+use super::math::{flush_range, inval_range};
 #[cfg(feature = "ax8860")]
 use std::fs;
 #[cfg(feature = "ax8860")]
@@ -11,9 +11,9 @@ use std::path::PathBuf;
 #[cfg(feature = "ax8860")]
 use std::time::Instant;
 #[cfg(feature = "ax8860")]
-use tessera_gpukit::ax8860::{Context, Kernel};
+pub use tessera_gpukit::ax8860::{Context, Kernel, RemoteMap, SignalBlock};
 #[cfg(feature = "ax8860")]
-use tessera_gpukit::device::Device;
+pub use tessera_gpukit::device::Device;
 
 pub(crate) const B8_BATCH: usize = 8;
 pub(crate) const B8_EXPERTS: usize = 64;
@@ -42,12 +42,12 @@ pub(crate) fn resident_source() -> &'static str {
 }
 
 /// Parses a resident kernel source with embedded includes.
-pub(crate) fn parse_resident(src: &str) -> Result<ax_tinyc::compile::Source, String> {
+pub fn parse_resident(src: &str) -> Result<ax_tinyc::compile::Source, String> {
     ax_tinyc::compile::Source::with_files(src, &tessera_ax8860_kernels::read_kernel)
 }
 
 /// Compiles kernel source and extracts its raw `.neu` payload.
-pub(crate) fn compile_neu(src: &str, defs: &[&str]) -> Result<Vec<u8>, String> {
+pub fn compile_neu(src: &str, defs: &[&str]) -> Result<Vec<u8>, String> {
     let parsed = parse_resident(src)?;
     let module = parsed.module(defs)?;
     let axmodel = ax_tinyc::asm::write_axmodel(&module)?;
@@ -56,7 +56,7 @@ pub(crate) fn compile_neu(src: &str, defs: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 #[inline(always)]
-pub(crate) fn encode_addr(phy: u64) -> [i32; 2] {
+pub fn encode_addr(phy: u64) -> [i32; 2] {
     if phy == 0 {
         return [0, 0];
     }
@@ -298,11 +298,11 @@ impl Default for ResidentKnobs {
 }
 
 #[cfg(feature = "ax8860")]
-pub(crate) struct CmmBuf {
+pub struct CmmBuf {
     ctx: Context,
-    pub(crate) vir: u64,
-    pub(crate) phy: u64,
-    pub(crate) size: usize,
+    pub vir: u64,
+    pub phy: u64,
+    pub size: usize,
 }
 
 #[cfg(feature = "ax8860")]
@@ -312,7 +312,7 @@ unsafe impl Sync for CmmBuf {}
 
 #[cfg(feature = "ax8860")]
 impl CmmBuf {
-    pub(crate) fn alloc_cached(ctx: &Context, size: usize) -> Result<Self, String> {
+    pub fn alloc_cached(ctx: &Context, size: usize) -> Result<Self, String> {
         let alloc_sz = size.max(64);
         let vir = ctx
             .alloc_cached(alloc_sz)
@@ -326,7 +326,7 @@ impl CmmBuf {
         })
     }
 
-    pub(crate) fn alloc_uncached(ctx: &Context, size: usize) -> Result<Self, String> {
+    pub fn alloc_uncached(ctx: &Context, size: usize) -> Result<Self, String> {
         let alloc_sz = size.max(64);
         let vir = ctx
             .alloc(alloc_sz)
@@ -341,32 +341,46 @@ impl CmmBuf {
     }
 
     #[inline]
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.vir as *mut u8, self.size) }
     }
 
     #[inline]
-    pub(crate) fn as_u16_mut(&mut self, count: usize) -> &mut [u16] {
+    pub fn as_u16_mut(&mut self, count: usize) -> &mut [u16] {
         debug_assert!(count * 2 <= self.size);
         unsafe { std::slice::from_raw_parts_mut(self.vir as *mut u16, count) }
     }
 
     #[inline]
-    pub(crate) fn flush(&self) -> Result<(), String> {
+    pub fn flush(&self) -> Result<(), String> {
         self.ctx
             .flush_cache(self.vir, self.size)
             .map_err(|e| format!("flush: {e}"))
     }
 
     #[inline]
-    pub(crate) fn invalidate(&self) -> Result<(), String> {
+    pub fn invalidate(&self) -> Result<(), String> {
         self.ctx
             .invalidate_cache(self.vir, self.size)
             .map_err(|e| format!("invalidate: {e}"))
     }
 
     #[inline]
-    pub(crate) fn inval_fast(&self, len: usize) -> Result<(), String> {
+    pub fn flush_fast(&self, len: usize) -> Result<(), String> {
+        let n = len.min(self.size);
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        {
+            unsafe { flush_range(self.vir as *const u8, n) };
+            Ok(())
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        self.ctx
+            .flush_cache(self.vir, n)
+            .map_err(|e| format!("flush_fast: {e}"))
+    }
+
+    #[inline]
+    pub fn inval_fast(&self, len: usize) -> Result<(), String> {
         let n = len.min(self.size);
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         {
@@ -377,6 +391,23 @@ impl CmmBuf {
         self.ctx
             .invalidate_cache(self.vir, n)
             .map_err(|e| format!("inval_fast: {e}"))
+    }
+
+    #[inline]
+    pub fn flush_slice_fast(&self, off: usize, len: usize) -> Result<(), String> {
+        let n = len.min(self.size.saturating_sub(off));
+        if n == 0 {
+            return Ok(());
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        {
+            unsafe { flush_range((self.vir as *const u8).add(off), n) };
+            Ok(())
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        self.ctx
+            .flush_cache(self.vir + off as u64, n)
+            .map_err(|e| format!("flush_slice_fast: {e}"))
     }
 }
 
@@ -401,6 +432,18 @@ pub(crate) fn write_table(buf: &mut CmmBuf, addrs: &[u64]) -> Result<(), String>
         words[2 * i + 1] = hi;
     }
     buf.flush()
+}
+
+/// Writes an NPU pointer table directly into uncached CMM.
+#[cfg(feature = "ax8860")]
+pub fn write_table_uncached(buf: &mut CmmBuf, addrs: &[u64]) {
+    let words = unsafe { std::slice::from_raw_parts_mut(buf.vir as *mut i32, addrs.len() * 2) };
+    for (i, &phy) in addrs.iter().enumerate() {
+        let [lo, hi] = encode_addr(phy);
+        words[2 * i] = lo;
+        words[2 * i + 1] = hi;
+    }
+    dsb_sy();
 }
 
 #[cfg(feature = "ax8860")]

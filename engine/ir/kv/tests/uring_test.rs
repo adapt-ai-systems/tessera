@@ -43,7 +43,7 @@ mod linux_uring {
         let mut f0 = File::open(&p0).unwrap();
         let f1 = File::open(&p1).unwrap();
         let pick = |i: usize| {
-            if i % 2 == 0 {
+            if i.is_multiple_of(2) {
                 (&f0, &raw0, i % 260)
             } else {
                 (&f1, &raw1, (259 - (i % 260)) % 260)

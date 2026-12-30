@@ -15,6 +15,8 @@ pub mod native;
 mod plan;
 #[cfg(all(test, feature = "ax8860"))]
 mod plan_test;
+#[cfg_attr(not(feature = "ax8860"), allow(dead_code))]
+pub mod qwen4;
 #[cfg(feature = "ax8860")]
 #[allow(dead_code)]
 mod runner;

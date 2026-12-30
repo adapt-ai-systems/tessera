@@ -321,6 +321,7 @@ pub(crate) struct SplitSliceJob {
 /// Deterministic 4-chip routing plan for `split_experts_nvfp4`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_split_expert_plan(
+    pool: Option<&tessera_ax8860::qwen4::pool::ThreadPool>,
     logits_raw: &[u16],
     gate_bias: &[f32],
     cfg: &super::weights::Ds41Config,
@@ -336,21 +337,48 @@ pub(crate) fn build_split_expert_plan(
     use super::doorbell::DS41_KV_DIM;
     use super::fast_cpu::route_gate_bf16;
     let n = reqs.len();
+    let mut row_picks = [([0usize; 16], [0.0f32; 16], 0usize); 8];
+    if n > 1
+        && let Some(p) = pool
+    {
+        let rp_ptr = row_picks.as_mut_ptr() as usize;
+        p.parallel_n(n.min(8), |tid, nt| {
+            for b in (tid..n).step_by(nt) {
+                let row_l = &logits_raw[b * DS41_KV_DIM..b * DS41_KV_DIM + cfg.n_routed_experts];
+                let res = route_gate_bf16(
+                    row_l,
+                    gate_bias,
+                    cfg.n_routed_experts,
+                    cfg.n_activated_experts,
+                    cfg.gate_temp,
+                    cfg.norm_topk_prob,
+                    cfg.route_scale,
+                    guard_ex,
+                    reqs[b].is_bos,
+                );
+                unsafe { *(rp_ptr as *mut ([usize; 16], [f32; 16], usize)).add(b) = res };
+            }
+        });
+    } else {
+        for (b, req) in reqs.iter().enumerate() {
+            let row_l = &logits_raw[b * DS41_KV_DIM..b * DS41_KV_DIM + cfg.n_routed_experts];
+            row_picks[b] = route_gate_bf16(
+                row_l,
+                gate_bias,
+                cfg.n_routed_experts,
+                cfg.n_activated_experts,
+                cfg.gate_temp,
+                cfg.norm_topk_prob,
+                cfg.route_scale,
+                guard_ex,
+                req.is_bos,
+            );
+        }
+    }
     let mut active = [(0usize, [0.0f32; 8]); 64];
     let mut n_act = 0usize;
-    for (b, req) in reqs.iter().enumerate() {
-        let row_l = &logits_raw[b * DS41_KV_DIM..b * DS41_KV_DIM + cfg.n_routed_experts];
-        let (top_ids, top_wts, k_act) = route_gate_bf16(
-            row_l,
-            gate_bias,
-            cfg.n_routed_experts,
-            cfg.n_activated_experts,
-            cfg.gate_temp,
-            cfg.norm_topk_prob,
-            cfg.route_scale,
-            guard_ex,
-            req.is_bos,
-        );
+    for b in 0..n {
+        let (top_ids, top_wts, k_act) = row_picks[b];
         for k in 0..k_act {
             let eid = top_ids[k];
             if let Some((_, wts)) = active[..n_act].iter_mut().find(|(e, _)| *e == eid) {

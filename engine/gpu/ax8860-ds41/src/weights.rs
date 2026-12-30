@@ -388,7 +388,7 @@ impl KvCaches {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_idx_k(
         &mut self,
-        pool: &tessera_ax8860::qwen4::pool::ThreadPool,
+        pool: Option<&tessera_ax8860::qwen4::pool::ThreadPool>,
         l: usize,
         pos: usize,
         ratio: usize,
@@ -405,15 +405,21 @@ impl KvCaches {
         use tessera_ax8860::qwen4::math::dot_f32;
 
         let mut k_raw = vec![0.0f32; id];
-        let k_ptr = k_raw.as_mut_ptr() as usize;
-        pool.parallel_n(8, |tid, nt| {
-            let lo = id * tid / nt;
-            let hi = id * (tid + 1) / nt;
-            for r in lo..hi {
-                let v = dot_f32(lat, &wk[r * hd..(r + 1) * hd]);
-                unsafe { *(k_ptr as *mut f32).add(r) = v };
+        if let Some(p) = pool {
+            let k_ptr = k_raw.as_mut_ptr() as usize;
+            p.parallel_n(8, |tid, nt| {
+                let lo = id * tid / nt;
+                let hi = id * (tid + 1) / nt;
+                for r in lo..hi {
+                    let v = dot_f32(lat, &wk[r * hd..(r + 1) * hd]);
+                    unsafe { *(k_ptr as *mut f32).add(r) = v };
+                }
+            });
+        } else {
+            for r in 0..id {
+                k_raw[r] = dot_f32(lat, &wk[r * hd..(r + 1) * hd]);
             }
-        });
+        }
         let mut k_n = vec![0.0f32; id];
         rms_norm_f32(&k_raw, kn, eps, &mut k_n);
         let (lcos, lsin) = yarn.slice(pos + 1 - ratio);
@@ -428,7 +434,7 @@ impl KvCaches {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_sparse_topk(
         &mut self,
-        pool: &tessera_ax8860::qwen4::pool::ThreadPool,
+        pool: Option<&tessera_ax8860::qwen4::pool::ThreadPool>,
         cfg: &Ds41Config,
         l: usize,
         pos: usize,
@@ -466,23 +472,44 @@ impl KvCaches {
         quant_fp4_act(&mut iq, 32, false);
         let w_scale = ((id * ih) as f32).sqrt().recip();
         let mut wts = vec![0.0f32; ih];
-        let w_ptr = wts.as_mut_ptr() as usize;
-        pool.parallel_n(8, |tid, nt| {
-            let lo = ih * tid / nt;
-            let hi = ih * (tid + 1) / nt;
-            for hh in lo..hi {
-                let v = dot_f32(x_norm, &wp[hh * dim..(hh + 1) * dim]) * w_scale;
-                unsafe { *(w_ptr as *mut f32).add(hh) = v };
+        if let Some(p) = pool {
+            let w_ptr = wts.as_mut_ptr() as usize;
+            p.parallel_n(8, |tid, nt| {
+                let lo = ih * tid / nt;
+                let hi = ih * (tid + 1) / nt;
+                for hh in lo..hi {
+                    let v = dot_f32(x_norm, &wp[hh * dim..(hh + 1) * dim]) * w_scale;
+                    unsafe { *(w_ptr as *mut f32).add(hh) = v };
+                }
+            });
+        } else {
+            for hh in 0..ih {
+                wts[hh] = dot_f32(x_norm, &wp[hh * dim..(hh + 1) * dim]) * w_scale;
             }
-        });
+        }
         let ik = &self.idx_k[self.shared_idx_l];
         let mut scores = vec![0.0f32; comp_len];
-        let s_ptr = scores.as_mut_ptr() as usize;
-        let nt_sc = if comp_len >= 16 { 8 } else { 1 };
-        pool.parallel_n(nt_sc, |tid, nt| {
-            let lo = comp_len * tid / nt;
-            let hi = comp_len * (tid + 1) / nt;
-            for t in lo..hi {
+        if let Some(p) = pool
+            && comp_len >= 16
+        {
+            let s_ptr = scores.as_mut_ptr() as usize;
+            p.parallel_n(8, |tid, nt| {
+                let lo = comp_len * tid / nt;
+                let hi = comp_len * (tid + 1) / nt;
+                for t in lo..hi {
+                    let kt = &ik[t * id..(t + 1) * id];
+                    let mut acc = 0.0f32;
+                    for (hh, &w) in wts.iter().enumerate() {
+                        let d = dot_f32(&iq[hh * id..(hh + 1) * id], kt);
+                        if d > 0.0 {
+                            acc += d * w;
+                        }
+                    }
+                    unsafe { *(s_ptr as *mut f32).add(t) = acc };
+                }
+            });
+        } else {
+            for (t, sc) in scores.iter_mut().enumerate() {
                 let kt = &ik[t * id..(t + 1) * id];
                 let mut acc = 0.0f32;
                 for (hh, &w) in wts.iter().enumerate() {
@@ -491,9 +518,9 @@ impl KvCaches {
                         acc += d * w;
                     }
                 }
-                unsafe { *(s_ptr as *mut f32).add(t) = acc };
+                *sc = acc;
             }
-        });
+        }
         if cfg.candidate_source_layer == Some(l) {
             self.shared_cands = select_cand_blocks(
                 &scores,
@@ -515,4 +542,47 @@ impl KvCaches {
         order.sort_unstable();
         self.shared_topk = order;
     }
+}
+
+#[cfg(feature = "ax8860")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quant_win_kv(
+    pool: &tessera_ax8860::qwen4::pool::ThreadPool,
+    kv_raw: &[u16],
+    kv_cmm: &mut [super::fast_cpu::KvCmmSlot],
+    reqs: &[super::turbo_proto::SlotStepReq],
+    l: usize,
+    n_layers: usize,
+    window_size: usize,
+    hd: usize,
+) -> Result<(), String> {
+    use super::fast_cpu::{ATTN_WIN_PAD, KvCmmSlot, quant_fp8_row};
+    let n = reqs.len();
+    let total_el = n_layers * ATTN_WIN_PAD * hd;
+    if n > 1 {
+        let raw_ptr = kv_raw.as_ptr() as usize;
+        let kc_ptr = kv_cmm.as_mut_ptr() as usize;
+        pool.parallel_n(n.min(8), |tid, nt| {
+            for b in (tid..n).step_by(nt) {
+                let sid = reqs[b].slot_id as usize;
+                let wslot = (reqs[b].pos as usize) % window_size;
+                let row_off = (l * ATTN_WIN_PAD + wslot) * hd;
+                unsafe {
+                    let src = std::slice::from_raw_parts((raw_ptr as *const u16).add(b * hd), hd);
+                    let kc = &mut *(kc_ptr as *mut KvCmmSlot).add(sid);
+                    let dst = &mut kc.win_kv.as_u16_mut(total_el)[row_off..row_off + hd];
+                    quant_fp8_row(src, dst);
+                    let _ = kc.win_kv.flush_slice_fast(row_off * 2, hd * 2);
+                }
+            }
+        });
+    } else {
+        let sid = reqs[0].slot_id as usize;
+        let wslot = (reqs[0].pos as usize) % window_size;
+        let row_off = (l * ATTN_WIN_PAD + wslot) * hd;
+        let dst = &mut kv_cmm[sid].win_kv.as_u16_mut(total_el)[row_off..row_off + hd];
+        quant_fp8_row(&kv_raw[..hd], dst);
+        kv_cmm[sid].win_kv.flush_slice_fast(row_off * 2, hd * 2)?;
+    }
+    Ok(())
 }

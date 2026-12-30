@@ -9,7 +9,7 @@ use super::doorbell::{
 use super::fast_cpu::{
     ATTN_HEADS_TP4, ATTN_WIN_PAD, DynCmm, HC_EYE_4X4, KvCmmSlot, OFF_HC_COMB, OFF_HC_POST,
     OFF_HC_PRE, OFF_HC_RAW, OFF_HC_SQ, OFF_HC_XSQ, OFF_PLAIN_COS, OFF_PLAIN_SINF, OFF_PLAIN_SINI,
-    StaticCmm, at_scratch_offs, quant_fp8_row, read_hc_mixes_buf, upload_sinks_rows,
+    StaticCmm, at_scratch_offs, quant_fp8_row, read_hc_mixes_par, upload_sinks_rows,
     write_attn_meta, write_hc_ctrl_buf,
 };
 #[cfg(feature = "ax8860")]
@@ -388,6 +388,7 @@ impl MtpWorkerState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_draft_block(
         &mut self,
+        pool: &tessera_ax8860::qwen4::pool::ThreadPool,
         db: &mut TurboDoorbell,
         b: &mut DynCmm,
         ch: &DeviceWorkerChannel,
@@ -488,7 +489,8 @@ impl MtpWorkerState {
             prefetched = false;
 
             let cw = &self.cpu_layers[m];
-            read_hc_mixes_buf(
+            read_hc_mixes_par(
+                pool,
                 &b.hc_mixes,
                 k_blk,
                 &cw.hc_attn_scale,
@@ -544,7 +546,8 @@ impl MtpWorkerState {
             }
 
             let cw = &self.cpu_layers[m];
-            read_hc_mixes_buf(
+            read_hc_mixes_par(
+                pool,
                 &b.hc_mixes,
                 k_blk,
                 &cw.hc_ffn_scale,
@@ -559,6 +562,7 @@ impl MtpWorkerState {
             b.kv.inval_fast(MTP_B_EXEC * hd * 2)?;
             let pw = &self.manifest.layers[m];
             let (max_sl, jobs) = build_split_expert_plan(
+                Some(pool),
                 b.kv.as_u16_mut(MTP_B_EXEC * hd),
                 &cw.gate_bias,
                 &self.mtp_cfg,

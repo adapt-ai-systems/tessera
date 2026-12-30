@@ -10,7 +10,7 @@ use super::fast_cpu::{
     ATTN_HEADS_TP4, ATTN_WIN_PAD, DynCmm, HC_EYE_4X4, KvCmmSlot, OFF_HC_COMB, OFF_HC_POST,
     OFF_HC_PRE, OFF_HC_RAW, OFF_HC_SQ, OFF_HC_XSQ, OFF_PLAIN_COS, OFF_PLAIN_SINF, OFF_PLAIN_SINI,
     OFF_YARN_COS, OFF_YARN_SINF, OFF_YARN_SINI, StaticCmm, alloc_kv_slots, at_scratch_offs,
-    open_turbo_doorbell, quant_fp8_row, read_hc_mixes_buf, run_engram_on_hyper,
+    open_turbo_doorbell, quant_fp8_row, read_hc_mixes_par, run_engram_on_hyper,
     run_sparse_comp_idx, write_attn_meta_buf, write_hc_ctrl_buf, write_rope_ctrl_buf,
 };
 #[cfg(feature = "ax8860")]
@@ -32,7 +32,7 @@ use super::turbo_proto::{
     host_all_reduce_bf16, recv_worker_init, update_top5_bf16,
 };
 #[cfg(feature = "ax8860")]
-use super::weights::{Ds41Config, KvCaches};
+use super::weights::{Ds41Config, KvCaches, quant_win_kv};
 #[cfg(feature = "ax8860")]
 use crate::axcl_rt::DeviceWorkerChannel;
 #[cfg(feature = "ax8860")]
@@ -200,13 +200,11 @@ impl TurboState {
         dbg: bool,
         log: &mut String,
     ) -> Result<Vec<Vec<usize>>, String> {
-        let n = reqs.len();
-        let hd = self.cfg.head_dim;
-        let ratio = self.cfg.compress_ratios[l];
-
+        let (n, hd, ratio) = (reqs.len(), self.cfg.head_dim, self.cfg.compress_ratios[l]);
         let t0 = Instant::now();
         let cw = &self.cpu_layers[l];
-        read_hc_mixes_buf(
+        read_hc_mixes_par(
+            &self.pool,
             &self.b.hc_mixes,
             n,
             &cw.hc_attn_scale,
@@ -221,18 +219,8 @@ impl TurboState {
         self.b.kv.inval_fast(b_exec * hd * 2)?;
         if !same_slot_causal {
             let kv_raw = self.b.kv.as_u16_mut(b_exec * hd);
-            for b in 0..n {
-                let sid = reqs[b].slot_id as usize;
-                let wslot = (reqs[b].pos as usize) % self.cfg.window_size;
-                let row_off = (l * ATTN_WIN_PAD + wslot) * hd;
-                let dst = &mut self.kv_cmm[sid]
-                    .win_kv
-                    .as_u16_mut(self.cfg.n_layers * ATTN_WIN_PAD * hd)[row_off..row_off + hd];
-                quant_fp8_row(&kv_raw[b * hd..(b + 1) * hd], dst);
-                self.kv_cmm[sid]
-                    .win_kv
-                    .flush_slice_fast(row_off * 2, hd * 2)?;
-            }
+            let (nl, ws) = (self.cfg.n_layers, self.cfg.window_size);
+            quant_win_kv(&self.pool, kv_raw, &mut self.kv_cmm, reqs, l, nl, ws, hd)?;
         }
         if dbg && l == 0 {
             self.b.hid.inval_fast(DS41_HIDDEN * 2)?;
@@ -304,7 +292,11 @@ impl TurboState {
             if n == 0 || n > self.max_batch {
                 return Err(format!("invalid batch size {n} (max {})", self.max_batch));
             }
-            batch_tier(n, self.max_batch)
+            if n > 4 && n <= 6 && self.mtp.is_some() && self.max_batch <= 6 {
+                MTP_B_EXEC
+            } else {
+                batch_tier(n, self.max_batch)
+            }
         };
         self.db.switch_batch(b_exec, &self.ch)?;
         if same_slot_causal && let Some(ref mut mtp) = self.mtp {
@@ -391,6 +383,7 @@ impl TurboState {
                         prof.hc_attn += t_hs.elapsed().as_secs_f64() * 1e3;
                     }
                     run_engram_on_hyper(
+                        &self.pool,
                         &mut self.db,
                         &mut self.b,
                         &self.cfg,
@@ -490,6 +483,8 @@ impl TurboState {
             } else {
                 let t_at = Instant::now();
                 let hd = self.cfg.head_dim;
+                let mut prev_meta: Option<(usize, &[usize])> = None;
+                let mut last_at = [0u64; 11];
                 for (b, req) in reqs.iter().enumerate() {
                     let sid = req.slot_id as usize;
                     if same_slot_causal {
@@ -516,27 +511,44 @@ impl TurboState {
                     } else {
                         &[]
                     };
-                    write_attn_meta_buf(&mut self.b.attn_order, &mut self.b.attn_mask, n_win, ci);
+                    if prev_meta != Some((n_win, ci)) {
+                        write_attn_meta_buf(
+                            &mut self.b.attn_order,
+                            &mut self.b.attn_mask,
+                            n_win,
+                            ci,
+                        );
+                        prev_meta = Some((n_win, ci));
+                    }
                     let at = self.attn_addrs(l, b, sid);
-                    self.db.exec_attn(&mut self.b.tbl, &at)?;
+                    if b + 1 < n {
+                        self.db.exec_attn(&mut self.b.tbl, &at)?;
+                    } else {
+                        last_at = at;
+                    }
                 }
                 prof.attn_cpu += t_at.elapsed().as_secs_f64() * 1e3;
+                let t_wo = Instant::now();
                 if self.db.is_c2c {
                     self.db.exec_doorbell_a(
                         &mut self.b.tbl,
-                        None,
+                        Some(&last_at),
                         &ao,
                         Some((&ffn_hy, &gate_a)),
                     )?;
                 } else {
-                    self.db.exec_doorbell_a(&mut self.b.tbl, None, &ao, None)?;
+                    self.db
+                        .exec_doorbell_a(&mut self.b.tbl, Some(&last_at), &ao, None)?;
                     self.b.out_hid.inval_fast(b_exec * dim * 2)?;
                     self.host_reduce_hid(b_exec, &mut prof)?;
                     self.db
                         .exec_hyper_and_gate(&mut self.b.tbl, &ffn_hy, &gate_a)?;
                 }
+                prof.wo_ab += t_wo.elapsed().as_secs_f64() * 1e3;
             }
-            prof.wo_ab += t_a.elapsed().as_secs_f64() * 1e3;
+            if n == 1 && b_exec == 1 {
+                prof.wo_ab += t_a.elapsed().as_secs_f64() * 1e3;
+            }
             if dbg && l == 0 {
                 self.b.out_hid.inval_fast(dim * 2)?;
                 fmt_vec_bf16(&mut log, "attn_out", self.b.out_hid.as_u16_mut(dim));
@@ -545,7 +557,8 @@ impl TurboState {
             // Decode FFN mHC mixes + MoE router logits.
             let t_rt = Instant::now();
             let cw = &self.cpu_layers[l];
-            read_hc_mixes_buf(
+            read_hc_mixes_par(
+                &self.pool,
                 &self.b.hc_mixes,
                 n,
                 &cw.hc_ffn_scale,
@@ -568,6 +581,7 @@ impl TurboState {
             };
             let pw = &self.manifest.layers[l];
             let (max_chip_slices, slice_jobs) = build_split_expert_plan(
+                Some(&self.pool),
                 self.b.kv.as_u16_mut(b_exec * DS41_KV_DIM),
                 &self.cpu_layers[l].gate_bias,
                 &self.cfg,
@@ -765,6 +779,13 @@ pub fn run_worker(
     threads: usize,
 ) -> Result<(), String> {
     let ch = Arc::new(DeviceWorkerChannel::open()?);
+    let ch_panic = Arc::clone(&ch);
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!("[rank {rank}] PANIC: {info}");
+        append_log_file("/tmp/ds41_panic.log", &msg);
+        append_log_file("/tmp/ds41_worker_err.txt", &msg);
+        let _ = ch_panic.send_framed(&encode_error(&msg));
+    }));
     let res = run_worker_inner(&ch, rank, world, cache_dir, threads);
     if let Err(ref e) = res {
         append_log_file("/tmp/ds41_worker_err.txt", &format!("[rank {rank}] {e}"));
@@ -912,6 +933,7 @@ fn run_worker_inner(
                 let (sid, start_pos, seed_e, noise_e) = decode_mtp_draft_req(&mut rd)?;
                 let mtp = state.mtp.as_mut().ok_or("MTP not initialized")?;
                 mtp.run_draft_block(
+                    &state.pool,
                     &mut state.db,
                     &mut state.b,
                     &state.ch,

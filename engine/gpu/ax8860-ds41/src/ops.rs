@@ -4,8 +4,8 @@ use super::weights::Ds41Config;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use tessera_ax8860::qwen4::bpe::byte_tables;
-use tessera_ax8860::qwen4::gguf::{bf16_to_f32, f32_to_fp8, fp8_to_f32, quant_fp4};
-use tessera_ax8860::qwen4::math::{sigmoid, signed_sqrt};
+use tessera_ax8860::qwen4::gguf::{f32_to_fp8, fp8_to_f32, quant_fp4};
+use tessera_ax8860::qwen4::math::sigmoid;
 
 /// BOS-spine expert guard table for DeepSeek-V4.1-Flash-1214.
 pub(crate) const DS41_1214_GUARD: &[(usize, &[usize])] = &[
@@ -290,42 +290,6 @@ pub(crate) fn select_cand_blocks(
         }
     }
     keep
-}
-
-/// Gated Engram residual injection matching `model.py:Engram.forward`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn engram_gate_add(
-    h: &mut [f32],
-    keys_bf16: &[u16],
-    val_bf16: &[u16],
-    q_weight: &[f32],
-    k_weight: &[f32],
-    hc_mult: usize,
-    dim: usize,
-    eps: f32,
-) {
-    let inv_sqrt_d = (dim as f32).sqrt().recip();
-    for c in 0..hc_mult {
-        let hc_off = c * dim;
-        let hs = &mut h[hc_off..hc_off + dim];
-        let ks = &keys_bf16[hc_off..hc_off + dim];
-        let qw = &q_weight[hc_off..hc_off + dim];
-        let kw = &k_weight[hc_off..hc_off + dim];
-        let (mut h_ss, mut k_ss, mut dot) = (0.0f32, 0.0f32, 0.0f32);
-        for d in 0..dim {
-            let hv = hs[d];
-            let kv = bf16_to_f32(ks[d]);
-            h_ss += hv * hv;
-            k_ss += kv * kv;
-            dot += hv * qw[d] * kw[d] * kv;
-        }
-        let rstd =
-            (h_ss / dim as f32 + eps).sqrt().recip() * (k_ss / dim as f32 + eps).sqrt().recip();
-        let gate = sigmoid(signed_sqrt(dot * rstd * inv_sqrt_d));
-        for d in 0..dim {
-            hs[d] += gate * bf16_to_f32(val_bf16[d]);
-        }
-    }
 }
 
 /// Stateful Engram n-gram hasher matching `inference/engram.py`.

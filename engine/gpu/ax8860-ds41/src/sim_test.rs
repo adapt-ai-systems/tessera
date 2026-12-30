@@ -37,187 +37,193 @@ fn sim_split_experts() {
         (3, vec![10, 20, 30, 40], 40)
     );
 
-    let (batch_e, hidden_e, slices_e) = (2usize, 1024usize, 8usize);
-    let mut rng_s = 0x1234_5678_9abc_def0u64;
-    let mut next_f = || -> f32 {
-        rng_s = rng_s
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (((rng_s >> 33) as f32) / ((1u64 << 31) as f32)) * 2.0 - 1.0
-    };
-    let x_e: Vec<u16> = (0..batch_e * hidden_e)
-        .map(|_| f32_to_bf16(next_f() * 0.5))
-        .collect();
-    let mut scales_e = vec![0.0f32; slices_e * 16];
-    let mut factors_e = vec![0.0f32; slices_e * batch_e * 8];
-    let mut want_e = vec![0.0f32; batch_e * hidden_e];
-    let nvfp4_lut = [
-        0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-    ];
-    let deq_nv = |w: &[u8], s: &[u8], rows: usize, cols: usize| -> Vec<f32> {
-        let mut out = vec![0.0f32; rows * cols];
-        let gs = cols / 16;
-        for r in 0..rows {
-            for k in 0..cols {
-                let b = w[r * (cols / 2) + k / 2];
-                let nib = if k % 2 == 0 { b & 0xf } else { b >> 4 } as usize;
-                out[r * cols + k] = nvfp4_lut[nib] * fp8_to_f32(s[r * gs + k / 16]);
-            }
-        }
-        out
-    };
-    let mut per_slice = Vec::with_capacity(slices_e);
-    for sl in 0..slices_e {
-        let sg = 0.08 + 0.02 * (sl as f32);
-        let su = 0.07 + 0.02 * (sl as f32);
-        scales_e[sl * 16..sl * 16 + 8].fill(sg);
-        scales_e[sl * 16 + 8..sl * 16 + 16].fill(su);
-        for b in 0..batch_e {
-            let fv = if (sl + b) % 3 == 0 {
-                0.0
-            } else {
-                0.3 + 0.1 * b as f32
-            };
-            let fb = (sl * batch_e + b) * 8;
-            factors_e[fb..fb + 8].fill(fv);
-        }
-        let gu_mat: Vec<f32> = (0..256 * hidden_e).map(|_| next_f() * 1.2).collect();
-        let mut gu_w = vec![0u8; 256 * (hidden_e / 2)];
-        let mut gu_s_raw = vec![0u8; 256 * (hidden_e / 16)];
-        pack_f32_nvfp4(
-            &gu_mat,
-            256,
-            hidden_e,
-            256,
-            hidden_e,
-            1.0,
-            &mut gu_w,
-            &mut gu_s_raw,
-        );
-        let mut gu_s = vec![0u8; gu_s_raw.len()];
-        order_nvfp4_scales(&gu_s_raw, 256, hidden_e / 16, &mut gu_s);
-
-        let dn_mat: Vec<f32> = (0..hidden_e * 128).map(|_| next_f() * 0.9).collect();
-        let mut dn_w = vec![0u8; hidden_e * 64];
-        let mut dn_s_pad = vec![0u8; hidden_e * 32];
-        pack_f32_nvfp4(
-            &dn_mat,
-            hidden_e,
-            128,
-            hidden_e,
-            128,
-            1.0,
-            &mut dn_w,
-            &mut dn_s_pad,
-        );
-        let mut dn_s_raw = vec![0u8; hidden_e * 8];
-        for r in 0..hidden_e {
-            dn_s_raw[r * 8..(r + 1) * 8].copy_from_slice(&dn_s_pad[r * 32..r * 32 + 8]);
-        }
-        let mut dn_s = vec![0u8; dn_s_raw.len()];
-        order_nvfp4_scales(&dn_s_raw, hidden_e, 8, &mut dn_s);
-
-        let gu_f = deq_nv(&gu_w, &gu_s_raw, 256, hidden_e);
-        let dn_f = deq_nv(&dn_w, &dn_s_raw, hidden_e, 128);
-        for b in 0..batch_e {
-            let mut h_sl = [0.0f32; 128];
-            let fac = factors_e[(sl * batch_e + b) * 8];
-            for o in 0..128 {
-                let (mut ga, mut ua) = (0.0f32, 0.0f32);
-                for k in 0..hidden_e {
-                    let xv = bf16_to_f32(x_e[b * hidden_e + k]);
-                    ga += xv * gu_f[o * hidden_e + k];
-                    ua += xv * gu_f[(128 + o) * hidden_e + k];
+    let (hidden_e, slices_e) = (1024usize, 8usize);
+    for batch_e in [6usize, 8usize] {
+        let mut rng_s = 0x1234_5678_9abc_def0u64 ^ (batch_e as u64);
+        let mut next_f = || -> f32 {
+            rng_s = rng_s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((rng_s >> 33) as f32) / ((1u64 << 31) as f32)) * 2.0 - 1.0
+        };
+        let x_e: Vec<u16> = (0..batch_e * hidden_e)
+            .map(|_| f32_to_bf16(next_f() * 0.5))
+            .collect();
+        let mut scales_e = vec![0.0f32; slices_e * 16];
+        let mut factors_e = vec![0.0f32; slices_e * batch_e * 8];
+        let mut want_e = vec![0.0f32; batch_e * hidden_e];
+        let nvfp4_lut = [
+            0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0,
+            -6.0,
+        ];
+        let deq_nv = |w: &[u8], s: &[u8], rows: usize, cols: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; rows * cols];
+            let gs = cols / 16;
+            for r in 0..rows {
+                for k in 0..cols {
+                    let b = w[r * (cols / 2) + k / 2];
+                    let nib = if k % 2 == 0 { b & 0xf } else { b >> 4 } as usize;
+                    out[r * cols + k] = nvfp4_lut[nib] * fp8_to_f32(s[r * gs + k / 16]);
                 }
-                h_sl[o] = silu((ga * sg).min(10.0)) * (ua * su).clamp(-10.0, 10.0) * fac;
             }
+            out
+        };
+        let mut per_slice = Vec::with_capacity(slices_e);
+        for sl in 0..slices_e {
+            let sg = 0.08 + 0.02 * (sl as f32);
+            let su = 0.07 + 0.02 * (sl as f32);
+            scales_e[sl * 16..sl * 16 + 8].fill(sg);
+            scales_e[sl * 16 + 8..sl * 16 + 16].fill(su);
+            for b in 0..batch_e {
+                let fv = if (sl + b) % 3 == 0 {
+                    0.0
+                } else {
+                    0.3 + 0.1 * b as f32
+                };
+                let fb = (sl * batch_e + b) * 8;
+                factors_e[fb..fb + 8].fill(fv);
+            }
+            let gu_mat: Vec<f32> = (0..256 * hidden_e).map(|_| next_f() * 1.2).collect();
+            let mut gu_w = vec![0u8; 256 * (hidden_e / 2)];
+            let mut gu_s_raw = vec![0u8; 256 * (hidden_e / 16)];
+            pack_f32_nvfp4(
+                &gu_mat,
+                256,
+                hidden_e,
+                256,
+                hidden_e,
+                1.0,
+                &mut gu_w,
+                &mut gu_s_raw,
+            );
+            let mut gu_s = vec![0u8; gu_s_raw.len()];
+            order_nvfp4_scales(&gu_s_raw, 256, hidden_e / 16, &mut gu_s);
+
+            let dn_mat: Vec<f32> = (0..hidden_e * 128).map(|_| next_f() * 0.9).collect();
+            let mut dn_w = vec![0u8; hidden_e * 64];
+            let mut dn_s_pad = vec![0u8; hidden_e * 32];
+            pack_f32_nvfp4(
+                &dn_mat,
+                hidden_e,
+                128,
+                hidden_e,
+                128,
+                1.0,
+                &mut dn_w,
+                &mut dn_s_pad,
+            );
+            let mut dn_s_raw = vec![0u8; hidden_e * 8];
             for r in 0..hidden_e {
-                let mut acc = 0.0f32;
+                dn_s_raw[r * 8..(r + 1) * 8].copy_from_slice(&dn_s_pad[r * 32..r * 32 + 8]);
+            }
+            let mut dn_s = vec![0u8; dn_s_raw.len()];
+            order_nvfp4_scales(&dn_s_raw, hidden_e, 8, &mut dn_s);
+
+            let gu_f = deq_nv(&gu_w, &gu_s_raw, 256, hidden_e);
+            let dn_f = deq_nv(&dn_w, &dn_s_raw, hidden_e, 128);
+            for b in 0..batch_e {
+                let mut h_sl = [0.0f32; 128];
+                let fac = factors_e[(sl * batch_e + b) * 8];
                 for o in 0..128 {
-                    acc += h_sl[o] * dn_f[r * 128 + o];
+                    let (mut ga, mut ua) = (0.0f32, 0.0f32);
+                    for k in 0..hidden_e {
+                        let xv = bf16_to_f32(x_e[b * hidden_e + k]);
+                        ga += xv * gu_f[o * hidden_e + k];
+                        ua += xv * gu_f[(128 + o) * hidden_e + k];
+                    }
+                    h_sl[o] = silu((ga * sg).min(10.0)) * (ua * su).clamp(-10.0, 10.0) * fac;
                 }
-                want_e[b * hidden_e + r] += acc;
+                for r in 0..hidden_e {
+                    let mut acc = 0.0f32;
+                    for o in 0..128 {
+                        acc += h_sl[o] * dn_f[r * 128 + o];
+                    }
+                    want_e[b * hidden_e + r] += acc;
+                }
+            }
+            per_slice.push((gu_w, gu_s, dn_w, dn_s));
+        }
+
+        let parsed = parse_resident(
+            &tessera_ax8860_kernels::read_kernel("split_experts_nvfp4.kernel").unwrap(),
+        )
+        .unwrap();
+        let pb_s = format!("batch={batch_e}");
+        let module = parsed
+            .module(&[
+                "n_cores=4",
+                pb_s.as_str(),
+                "slices=8",
+                "hidden=1024",
+                "joined=2",
+                "rounds=0",
+            ])
+            .unwrap();
+        let axm = write_axmodel(&module).unwrap();
+        let kern = SimKernel::from_axmodel(&axm).unwrap();
+        let mut mem = Memory::new();
+        let alloc_wr = |mem: &mut Memory, bytes: &[u8]| -> u64 {
+            let (a, _) = mem.alloc(bytes.len().max(64) as u64, 64, false).unwrap();
+            mem.write(a, bytes).unwrap();
+            a
+        };
+        let zero_off = alloc_wr(&mut mem, &[0u8; 64]);
+        let mut in_addrs = Vec::new();
+        in_addrs.push(alloc_wr(
+            &mut mem,
+            &x_e.iter().flat_map(|u| u.to_le_bytes()).collect::<Vec<_>>(),
+        ));
+        in_addrs.push(alloc_wr(
+            &mut mem,
+            &scales_e
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        ));
+        in_addrs.push(alloc_wr(
+            &mut mem,
+            &factors_e
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        ));
+        for (gw, gs, dw, ds) in &per_slice {
+            in_addrs.push(alloc_wr(&mut mem, gw));
+            in_addrs.push(alloc_wr(&mut mem, gs));
+            in_addrs.push(alloc_wr(&mut mem, dw));
+            in_addrs.push(alloc_wr(&mut mem, ds));
+        }
+        let (a_y, _) = mem
+            .alloc((batch_e * hidden_e * 2) as u64, 64, false)
+            .unwrap();
+        let (a_cs, _) = mem
+            .alloc((4 * batch_e * hidden_e * 2) as u64, 64, false)
+            .unwrap();
+        let mut args = Vec::new();
+        let mut cur = 0usize;
+        for reg in kern.inputs() {
+            if reg.name.ends_with("_offset") {
+                args.push(zero_off);
+            } else {
+                args.push(in_addrs[cur]);
+                cur += 1;
             }
         }
-        per_slice.push((gu_w, gu_s, dn_w, dn_s));
-    }
-
-    let parsed =
-        parse_resident(&tessera_ax8860_kernels::read_kernel("split_experts_nvfp4.kernel").unwrap())
-            .unwrap();
-    let module = parsed
-        .module(&[
-            "n_cores=4",
-            "batch=2",
-            "slices=8",
-            "hidden=1024",
-            "joined=2",
-            "rounds=0",
-        ])
-        .unwrap();
-    let axm = write_axmodel(&module).unwrap();
-    let kern = SimKernel::from_axmodel(&axm).unwrap();
-    let mut mem = Memory::new();
-    let alloc_wr = |mem: &mut Memory, bytes: &[u8]| -> u64 {
-        let (a, _) = mem.alloc(bytes.len().max(64) as u64, 64, false).unwrap();
-        mem.write(a, bytes).unwrap();
-        a
-    };
-    let zero_off = alloc_wr(&mut mem, &[0u8; 64]);
-    let mut in_addrs = Vec::new();
-    in_addrs.push(alloc_wr(
-        &mut mem,
-        &x_e.iter().flat_map(|u| u.to_le_bytes()).collect::<Vec<_>>(),
-    ));
-    in_addrs.push(alloc_wr(
-        &mut mem,
-        &scales_e
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    ));
-    in_addrs.push(alloc_wr(
-        &mut mem,
-        &factors_e
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    ));
-    for (gw, gs, dw, ds) in &per_slice {
-        in_addrs.push(alloc_wr(&mut mem, gw));
-        in_addrs.push(alloc_wr(&mut mem, gs));
-        in_addrs.push(alloc_wr(&mut mem, dw));
-        in_addrs.push(alloc_wr(&mut mem, ds));
-    }
-    let (a_y, _) = mem
-        .alloc((batch_e * hidden_e * 2) as u64, 64, false)
-        .unwrap();
-    let (a_cs, _) = mem
-        .alloc((4 * batch_e * hidden_e * 2) as u64, 64, false)
-        .unwrap();
-    let mut args = Vec::new();
-    let mut cur = 0usize;
-    for reg in kern.inputs() {
-        if reg.name.ends_with("_offset") {
-            args.push(zero_off);
-        } else {
-            args.push(in_addrs[cur]);
-            cur += 1;
+        args.push(a_y);
+        args.push(a_cs);
+        Chip::default().run(&kern, &args, &mut mem).unwrap();
+        let mut raw = vec![0u8; batch_e * hidden_e * 2];
+        mem.read(a_y, &mut raw).unwrap();
+        let (mut se, mut sw) = (0.0f64, 0.0f64);
+        for (i, &w) in want_e.iter().enumerate() {
+            let g = bf16_to_f32(u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]));
+            se += ((g - w) as f64).powi(2);
+            sw += (w as f64).powi(2);
         }
+        let rel = (se / sw.max(1e-12)).sqrt();
+        assert!(sw > 1.0, "split_experts_nvfp4 B={batch_e} zero ref");
+        assert!(rel < 0.015, "split_experts_nvfp4 B={batch_e} rel_rms={rel}");
     }
-    args.push(a_y);
-    args.push(a_cs);
-    Chip::default().run(&kern, &args, &mut mem).unwrap();
-    let mut raw = vec![0u8; batch_e * hidden_e * 2];
-    mem.read(a_y, &mut raw).unwrap();
-    let (mut se, mut sw) = (0.0f64, 0.0f64);
-    for (i, &w) in want_e.iter().enumerate() {
-        let g = bf16_to_f32(u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]));
-        se += ((g - w) as f64).powi(2);
-        sw += (w as f64).powi(2);
-    }
-    let rel = (se / sw.max(1e-12)).sqrt();
-    assert!(rel < 0.015, "split_experts_nvfp4 rel_rms={rel}");
 }
 
 /// Sparse MLA attention over SWA ring + compressed KV with `attn_sink`.

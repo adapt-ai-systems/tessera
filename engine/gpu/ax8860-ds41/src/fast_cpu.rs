@@ -231,6 +231,62 @@ pub(crate) fn alloc_kv_slots(
 
 #[cfg(feature = "ax8860")]
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn read_hc_mixes_par(
+    pool: &tessera_ax8860::qwen4::pool::ThreadPool,
+    buf: &CmmBuf,
+    n: usize,
+    hc_scale: &[f32; 3],
+    hc_base: &[f32],
+    hc_mult: usize,
+    sinkhorn_iters: usize,
+    hc_eps: f32,
+    pre: &mut [[f32; 4]],
+    post: &mut [[f32; 4]],
+    comb_t: &mut [[f32; 16]],
+) {
+    if n <= 1 {
+        read_hc_mixes_buf(
+            buf,
+            n,
+            hc_scale,
+            hc_base,
+            hc_mult,
+            sinkhorn_iters,
+            hc_eps,
+            pre,
+            post,
+            comb_t,
+        );
+        return;
+    }
+    let mix_hc = 24usize;
+    let _ = buf.inval_fast(n * mix_hc * 4);
+    let src_ptr = buf.vir as usize;
+    let pre_ptr = pre.as_mut_ptr() as usize;
+    let post_ptr = post.as_mut_ptr() as usize;
+    let comb_ptr = comb_t.as_mut_ptr() as usize;
+    pool.parallel_n(n.min(8), |tid, nt| {
+        for b in (tid..n).step_by(nt) {
+            unsafe {
+                let s = std::slice::from_raw_parts((src_ptr as *const f32).add(b * mix_hc), mix_hc);
+                hc_mixes_raw(
+                    s,
+                    hc_scale,
+                    hc_base,
+                    hc_mult,
+                    sinkhorn_iters,
+                    hc_eps,
+                    &mut *(pre_ptr as *mut [f32; 4]).add(b),
+                    &mut *(post_ptr as *mut [f32; 4]).add(b),
+                    &mut *(comb_ptr as *mut [f32; 16]).add(b),
+                );
+            }
+        }
+    });
+}
+
+#[cfg(feature = "ax8860")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_hc_mixes_buf(
     buf: &CmmBuf,
     n: usize,
@@ -581,6 +637,7 @@ pub(crate) fn open_turbo_doorbell(
 #[cfg(feature = "ax8860")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_engram_on_hyper(
+    pool: &tessera_ax8860::qwen4::pool::ThreadPool,
     db: &mut super::turbo_doorbell::TurboDoorbell,
     b: &mut DynCmm,
     cfg: &super::weights::Ds41Config,
@@ -592,7 +649,7 @@ pub(crate) fn run_engram_on_hyper(
     prof: &mut super::turbo_proto::StepProf,
 ) -> Result<(), String> {
     use super::doorbell::{DS41_ENGRAM_CHUNK, DS41_ENGRAM_CHUNKS, DS41_ENGRAM_IN};
-    use super::ops::engram_gate_add;
+    use tessera_ax8860::qwen4::math::{sigmoid, signed_sqrt};
     let t0 = std::time::Instant::now();
     let (n, dim, hc_mult, eps) = (reqs.len(), cfg.dim, cfg.hc_mult, cfg.norm_eps);
     let mut keys = vec![vec![0u16; hc_mult * dim]; n];
@@ -621,14 +678,40 @@ pub(crate) fn run_engram_on_hyper(
     }
     let h_bytes = b_exec * hc_mult * dim * 4;
     b.hyper.inval_fast(h_bytes)?;
-    let h_all =
-        unsafe { std::slice::from_raw_parts_mut(b.hyper.vir as *mut f32, b_exec * hc_mult * dim) };
-    for row in 0..n {
-        let hb = &mut h_all[row * hc_mult * dim..(row + 1) * hc_mult * dim];
-        engram_gate_add(
-            hb, &keys[row], &vals[row], &cw.eng_q, &cw.eng_k, hc_mult, dim, eps,
-        );
-    }
+    let h_ptr = b.hyper.vir as usize;
+    let total_streams = n * hc_mult;
+    let inv_sqrt_d = (dim as f32).sqrt().recip();
+    pool.parallel_n(total_streams.min(8), |tid, nt| {
+        for idx in (tid..total_streams).step_by(nt) {
+            let row = idx / hc_mult;
+            let c = idx % hc_mult;
+            let hc_off = c * dim;
+            let hs = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (h_ptr as *mut f32).add((row * hc_mult + c) * dim),
+                    dim,
+                )
+            };
+            let ks = &keys[row][hc_off..hc_off + dim];
+            let vs = &vals[row];
+            let qw = &cw.eng_q[hc_off..hc_off + dim];
+            let kw = &cw.eng_k[hc_off..hc_off + dim];
+            let (mut h_ss, mut k_ss, mut dot) = (0.0f32, 0.0f32, 0.0f32);
+            for d in 0..dim {
+                let hv = hs[d];
+                let kv = bf16_to_f32(ks[d]);
+                h_ss += hv * hv;
+                k_ss += kv * kv;
+                dot += hv * qw[d] * kw[d] * kv;
+            }
+            let rstd =
+                (h_ss / dim as f32 + eps).sqrt().recip() * (k_ss / dim as f32 + eps).sqrt().recip();
+            let gate = sigmoid(signed_sqrt(dot * rstd * inv_sqrt_d));
+            for d in 0..dim {
+                hs[d] += gate * bf16_to_f32(vs[d]);
+            }
+        }
+    });
     b.hyper.flush_fast(h_bytes)?;
     prof.engram += t0.elapsed().as_secs_f64() * 1e3;
     Ok(())
@@ -718,52 +801,114 @@ pub(crate) fn run_sparse_comp_idx(
     }
     if pw.idx_wq.is_some() {
         let (id, ih) = (cfg.index_head_dim, cfg.index_n_heads);
+        let par_slots = n > 1 && !same_slot_causal;
         if let (Some(wk), Some(kn)) = (&cw.idx_wk, &cw.idx_kn) {
-            for r in 0..n {
-                let Some(ref lat) = latents[r] else { continue };
-                let sid = reqs[r].slot_id as usize;
-                slots[sid].push_idx_k(
-                    pool,
-                    l,
-                    reqs[r].pos as usize,
-                    ratio,
-                    hd,
-                    id,
-                    rd,
-                    eps,
-                    lat,
-                    wk,
-                    kn,
-                    yarn_rope,
-                );
+            if par_slots {
+                let slots_ptr = slots.as_mut_ptr() as usize;
+                pool.parallel_n(n.min(8), |tid, nt| {
+                    for r in (tid..n).step_by(nt) {
+                        let Some(ref lat) = latents[r] else { continue };
+                        let sid = reqs[r].slot_id as usize;
+                        unsafe {
+                            (*((slots_ptr as *mut super::weights::KvCaches).add(sid))).push_idx_k(
+                                None,
+                                l,
+                                reqs[r].pos as usize,
+                                ratio,
+                                hd,
+                                id,
+                                rd,
+                                eps,
+                                lat,
+                                wk,
+                                kn,
+                                yarn_rope,
+                            );
+                        }
+                    }
+                });
+            } else {
+                for r in 0..n {
+                    let Some(ref lat) = latents[r] else { continue };
+                    let sid = reqs[r].slot_id as usize;
+                    slots[sid].push_idx_k(
+                        Some(pool),
+                        l,
+                        reqs[r].pos as usize,
+                        ratio,
+                        hd,
+                        id,
+                        rd,
+                        eps,
+                        lat,
+                        wk,
+                        kn,
+                        yarn_rope,
+                    );
+                }
             }
         }
         if idx_ran {
             b.idxq.inval_fast(b_exec * ih * id * 2)?;
             b.hid.inval_fast(b_exec * DS41_HIDDEN * 2)?;
-            let mut x_f = vec![0.0f32; DS41_HIDDEN];
             let hid_u16 = b.hid.as_u16_mut(b_exec * DS41_HIDDEN);
             let iq_raw = b.idxq.as_u16_mut(b_exec * ih * id);
             let wp = cw.idx_wp.as_ref().unwrap();
             if same_slot_causal {
                 topk_rows.resize(n, Vec::new());
             }
-            for r in 0..n {
-                bf16_to_f32_slice(&hid_u16[r * DS41_HIDDEN..(r + 1) * DS41_HIDDEN], &mut x_f);
-                let sid = reqs[r].slot_id as usize;
-                slots[sid].select_sparse_topk(
-                    pool,
-                    cfg,
-                    l,
-                    reqs[r].pos as usize,
-                    ratio,
-                    &iq_raw[r * ih * id..(r + 1) * ih * id],
-                    &x_f,
-                    wp,
-                    yarn_rope,
-                );
-                if same_slot_causal {
-                    topk_rows[r] = slots[sid].shared_topk.clone();
+            if par_slots {
+                let slots_ptr = slots.as_mut_ptr() as usize;
+                let hid_ptr = hid_u16.as_ptr() as usize;
+                let iq_ptr = iq_raw.as_ptr() as usize;
+                pool.parallel_n(n.min(8), |tid, nt| {
+                    let mut x_f = vec![0.0f32; DS41_HIDDEN];
+                    for r in (tid..n).step_by(nt) {
+                        unsafe {
+                            let h_sl = std::slice::from_raw_parts(
+                                (hid_ptr as *const u16).add(r * DS41_HIDDEN),
+                                DS41_HIDDEN,
+                            );
+                            let q_sl = std::slice::from_raw_parts(
+                                (iq_ptr as *const u16).add(r * ih * id),
+                                ih * id,
+                            );
+                            bf16_to_f32_slice(h_sl, &mut x_f);
+                            let sid = reqs[r].slot_id as usize;
+                            (*((slots_ptr as *mut super::weights::KvCaches).add(sid)))
+                                .select_sparse_topk(
+                                    None,
+                                    cfg,
+                                    l,
+                                    reqs[r].pos as usize,
+                                    ratio,
+                                    q_sl,
+                                    &x_f,
+                                    wp,
+                                    yarn_rope,
+                                );
+                        }
+                    }
+                });
+            } else {
+                let mut x_f = vec![0.0f32; DS41_HIDDEN];
+                for r in 0..n {
+                    bf16_to_f32_slice(&hid_u16[r * DS41_HIDDEN..(r + 1) * DS41_HIDDEN], &mut x_f);
+                    let sid = reqs[r].slot_id as usize;
+                    slots[sid].select_sparse_topk(
+                        Some(pool),
+                        cfg,
+                        l,
+                        reqs[r].pos as usize,
+                        ratio,
+                        &iq_raw[r * ih * id..(r + 1) * ih * id],
+                        &x_f,
+                        wp,
+                        yarn_rope,
+                    );
+                    if same_slot_causal {
+                        topk_rows[r] = slots[sid].shared_topk.clone();
+                    }
                 }
             }
         } else {
@@ -772,18 +917,41 @@ pub(crate) fn run_sparse_comp_idx(
             }
         }
     }
-    for (r, lat_opt) in latents.into_iter().enumerate() {
-        if let Some(mut lat) = lat_opt {
-            let sid = reqs[r].slot_id as usize;
-            let pos = reqs[r].pos as usize;
-            let (lcos, lsin) = yarn_rope.slice(pos + 1 - ratio);
-            apply_rope_interleaved(&mut lat[hd - rd..hd], lcos, lsin, false);
-            quant_fp4_act(&mut lat, 16, true);
-            let row_off = (kv_src_idx[l] * max_seq_pad + pos / ratio) * hd;
-            let total_el = cfg.kv_source_layers.len().max(1) * max_seq_pad * hd;
-            let dst = &mut kv_cmm[sid].comp_kv.as_u16_mut(total_el)[row_off..row_off + hd];
-            f32_to_bf16_slice(&lat, dst);
-            kv_cmm[sid].comp_kv.flush_slice_fast(row_off * 2, hd * 2)?;
+    let total_el = cfg.kv_source_layers.len().max(1) * max_seq_pad * hd;
+    if n > 1 && !same_slot_causal && latents.iter().any(Option::is_some) {
+        let kv_ptr = kv_cmm.as_mut_ptr() as usize;
+        let lat_ptr = latents.as_mut_ptr() as usize;
+        pool.parallel_n(n.min(8), |tid, nt| {
+            for r in (tid..n).step_by(nt) {
+                unsafe {
+                    if let Some(ref mut lat) = *(lat_ptr as *mut Option<Vec<f32>>).add(r) {
+                        let sid = reqs[r].slot_id as usize;
+                        let pos = reqs[r].pos as usize;
+                        let (lcos, lsin) = yarn_rope.slice(pos + 1 - ratio);
+                        apply_rope_interleaved(&mut lat[hd - rd..hd], lcos, lsin, false);
+                        quant_fp4_act(lat, 16, true);
+                        let row_off = (kv_src_idx[l] * max_seq_pad + pos / ratio) * hd;
+                        let kc = &mut *(kv_ptr as *mut KvCmmSlot).add(sid);
+                        let dst = &mut kc.comp_kv.as_u16_mut(total_el)[row_off..row_off + hd];
+                        f32_to_bf16_slice(lat, dst);
+                        let _ = kc.comp_kv.flush_slice_fast(row_off * 2, hd * 2);
+                    }
+                }
+            }
+        });
+    } else {
+        for (r, lat_opt) in latents.into_iter().enumerate() {
+            if let Some(mut lat) = lat_opt {
+                let sid = reqs[r].slot_id as usize;
+                let pos = reqs[r].pos as usize;
+                let (lcos, lsin) = yarn_rope.slice(pos + 1 - ratio);
+                apply_rope_interleaved(&mut lat[hd - rd..hd], lcos, lsin, false);
+                quant_fp4_act(&mut lat, 16, true);
+                let row_off = (kv_src_idx[l] * max_seq_pad + pos / ratio) * hd;
+                let dst = &mut kv_cmm[sid].comp_kv.as_u16_mut(total_el)[row_off..row_off + hd];
+                f32_to_bf16_slice(&lat, dst);
+                kv_cmm[sid].comp_kv.flush_slice_fast(row_off * 2, hd * 2)?;
+            }
         }
     }
     prof.comp_idx += t_ci.elapsed().as_secs_f64() * 1e3;

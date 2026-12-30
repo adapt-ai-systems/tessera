@@ -303,8 +303,8 @@ impl TurboDoorbell {
             let cmd_buf = z(words * 4)?;
             let sh_buf = z(words * 4)?;
             let done_buf = z(4 * words * 4)?;
-            let moe_scales = z((ehi * 2 * 4).next_multiple_of(64))?;
-            let moe_factors = z((ehi * b * 4).next_multiple_of(64))?;
+            let moe_scales = CmmBuf::alloc_cached(ctx, (ehi * 16 * 4).next_multiple_of(64))?;
+            let moe_factors = CmmBuf::alloc_cached(ctx, (ehi * b * 8 * 4).next_multiple_of(64))?;
             let moe_table = z((8 + 4 * ehi) * 8 + 64)?;
 
             let (syms, _bufs, s_names) = collect_symbols(&module);
@@ -374,7 +374,7 @@ impl TurboDoorbell {
         let mut unused = CmmBuf::alloc_uncached(ctx, 32)?;
         unused.as_mut_slice().fill(0);
         dsb_sy();
-        let init_idx = if slots.len() == 2 && slots[1].batch == 6 {
+        let init_idx = if slots.iter().any(|s| s.batch == 6) {
             0
         } else {
             slots.len() - 1
@@ -708,6 +708,8 @@ impl TurboDoorbell {
         let is_c2c = self.is_c2c;
         let tbl_phy = {
             let sl = &mut self.slots[self.active_idx];
+            assert!(cmd_slices * 16 * 4 <= sl.moe_scales.size);
+            assert!(cmd_slices * b_exec * 8 * 4 <= sl.moe_factors.size);
             let sc = unsafe {
                 std::slice::from_raw_parts_mut(sl.moe_scales.vir as *mut f32, cmd_slices * 16)
             };
@@ -930,7 +932,7 @@ fn batch_tiers(max_batch: usize, mtp: bool) -> Vec<usize> {
     if mtp {
         b.push(6);
     }
-    if max_batch >= 5 {
+    if max_batch >= 7 || (!mtp && max_batch >= 5) {
         b.push(DS41_B8_BATCH);
     }
     b

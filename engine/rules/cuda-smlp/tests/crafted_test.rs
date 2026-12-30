@@ -1,6 +1,9 @@
 //! Checks on crafted inputs, outside the JSON case format.
 mod common;
 use common::{assert_close, cuda, exec, smlp};
+use tessera_cuda_attention as _;
+use tessera_cuda_int8 as _;
+use tessera_cuda_mx4 as _;
 use tessera_cuda_smlp as _;
 use tessera_graph::DimName::Rows;
 use tessera_interp::{Tensor, run};

@@ -2,6 +2,7 @@
 mod common;
 use common::{assert_close, bad, bf16_io, cuda, exec, freeze, gb10_host, scope, smlp};
 use common::{logits, names, to_f32, tuned, typed};
+use tessera_cuda_mhc as _;
 use tessera_cuda_smlp::{PLAIN_BODIES, SITU_BODIES};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::{Act, DType, Dim, DimName::Rows, Graph, PathSeg, TensorType};

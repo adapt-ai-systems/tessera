@@ -13,7 +13,7 @@ use tessera_graph::{DType, Dim, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::kept::{self, Layout};
-use tessera_lower::{Device, Pins, View, lower};
+use tessera_lower::{Device, Pins, Settings, View, lower};
 use tessera_run::open;
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
@@ -114,6 +114,33 @@ fn assert_close_scores(got: &[f32], want: &[f32], tol: f32, tag: &str) {
     assert!(worst < tol, "{tag}: max diff {worst:e} >= {tol:e}");
 }
 
+type Segs = [(u32, u32, u32)];
+
+/// Checks `steps` on `dev` against the interpreter. Returns each entry.
+fn check_steps(
+    g: &Graph,
+    settings: &Settings,
+    dev: &Device,
+    draws: &mut Noise,
+    (heads, dim, tol): (u64, u64, f32),
+    steps: &[&Segs],
+    tag: &str,
+) -> Vec<String> {
+    let (mut store, mut runner, mut entries) = (Store::default(), None, Vec::new());
+    for spec in steps {
+        let (slots, pos) = rows(spec);
+        let (inputs, n, furthest) = step_inputs(draws, heads, dim, slots, pos);
+        let want = run_kept(g, &[], &mut store, 0, &inputs).unwrap();
+        let sizes = [(Seqs, 4), (Rows, n as u64), (Context, furthest)];
+        let plan = lower(g, 0, &sizes, dev).unwrap();
+        let st = rule_step(&plan, "indexer_metal", Some("indexer_metal"));
+        entries.push(st.kernel.source().entry().to_string());
+        let got = advance(&mut runner, plan, settings, None, &inputs).remove(0);
+        assert_close_scores(got.floats().unwrap(), want[0].floats().unwrap(), tol, tag);
+    }
+    entries
+}
+
 #[test]
 fn indexer_metal_ragged_matches() {
     let Some(settings) = metal() else { return };
@@ -144,26 +171,13 @@ fn indexer_metal_ragged_matches() {
             pins = pins.kept(kv_form);
         }
         for &layout in &layouts {
-            let (mut store, mut runner) = (Store::default(), None);
-            let steps: [&[(u32, u32, u32)]; 2] = [
-                &[(0, 0, 19), (1, 0, 7)],
-                &[(0, 19, 1), (1, 7, 1), (2, 0, 5)],
-            ];
-            for spec in steps {
-                let (slots, pos) = rows(spec);
-                let (inputs, n, furthest) = step_inputs(&mut draws, heads, dim, slots, pos);
-                let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-                let sizes = [(Seqs, 4), (Rows, n as u64), (Context, furthest)];
-                let mut device = Device::guess(&settings)
-                    .favoring("indexer_metal")
-                    .pinned(pins.clone());
-                device.kept = layout;
-                let plan = lower(&g, 0, &sizes, &device).unwrap();
-                assert!(has(&plan, "indexer_metal"));
-                let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
-                let tag = format!("h={heads} d={dim} {} {}", kv_form.name(), layout.name());
-                assert_close_scores(got.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
-            }
+            let mut device = Device::guess(&settings)
+                .favoring("indexer_metal")
+                .pinned(pins.clone());
+            device.kept = layout;
+            let tag = format!("h={heads} d={dim} {} {}", kv_form.name(), layout.name());
+            let steps: [&Segs; 2] = [&[(0, 0, 19), (1, 0, 7)], &[(0, 19, 1), (1, 7, 1), (2, 0, 5)]];
+            check_steps(&g, &settings, &device, &mut draws, (heads, dim, tol), &steps, &tag);
         }
     }
 }
@@ -591,30 +605,19 @@ fn indexer_metal_tx_parity() {
         if act_form.name() != "f32" {
             pins = pins.activations(act_form);
         }
-        let (mut store, mut runner) = (Store::default(), None);
+        let mut dev = Device::guess(&settings)
+            .favoring("indexer_metal")
+            .pinned(pins);
+        dev.kept = layout;
+        dev.knobs.parse(&format!("indexer_metal:{knob}")).unwrap();
+        let tag = format!("tx h={heads} d={dim} {} {knob}", kv_form.name());
         // Ragged multi-slot prefill and non-aligned tail rows.
-        let steps: [&[(u32, u32, u32)]; 2] = [
+        let steps: [&Segs; 2] = [
             &[(0, 0, 260), (1, 0, 130)],
             &[(0, 260, 73), (1, 130, 35), (2, 0, 64)],
         ];
-        for spec in steps {
-            let (slots, pos) = rows(spec);
-            let (inputs, n, furthest) = step_inputs(&mut draws, heads, dim, slots, pos);
-            let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-            let mut dev = Device::guess(&settings)
-                .favoring("indexer_metal")
-                .pinned(pins.clone());
-            dev.kept = layout;
-            dev.knobs.parse(&format!("indexer_metal:{knob}")).unwrap();
-            let sizes = [(Seqs, 4), (Rows, n as u64), (Context, furthest)];
-            let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            let st = rule_step(&plan, "indexer_metal", Some("indexer_metal"));
-            if dev.platform.limits.tensor_ops {
-                assert!(st.kernel.source().entry().starts_with("idx_tx"));
-            }
-            let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
-            let tag = format!("tx h={heads} d={dim} {} {knob}", kv_form.name());
-            assert_close_scores(got.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
-        }
+        let entries = check_steps(&g, &settings, &dev, &mut draws, (heads, dim, tol), &steps, &tag);
+        let tx = entries.iter().all(|e| e.starts_with("idx_tx"));
+        assert!(!dev.platform.limits.tensor_ops || tx);
     }
 }

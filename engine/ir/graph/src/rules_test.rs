@@ -391,18 +391,16 @@ fn step(tys: Vec<TensorType>, op: Op, roles: &[Role]) -> Graph {
     g
 }
 
-/// The output op and gathers once `g` verifies and trims.
-fn trimmed_gathers(g: &Graph) -> (Op, usize) {
+/// Gathers left after `g` verifies and trims.
+fn trimmed_gathers(g: &Graph, attend_last: bool) -> usize {
     verify(g).unwrap();
     assert_eq!(&Graph::from_json(&g.to_json()).unwrap(), g);
     let trimmed = trim(g, 0).unwrap();
     let attend = trimmed.node(trimmed.entries[0].outputs[0].node);
+    assert_eq!(matches!(attend.op, Op::Attend(_)), attend_last);
     assert_eq!(attend.ty.shape.0[0], DimExpr::Dim(Picks));
     let gather = |n: &&Node| n.op == Op::Select(Select::Gather);
-    (
-        attend.op.clone(),
-        trimmed.nodes.iter().filter(gather).count(),
-    )
+    trimmed.nodes.iter().filter(gather).count()
 }
 
 #[test]
@@ -420,15 +418,11 @@ fn attend_bias_trims() {
         (a.arity(), a.sinks_arg(), a.rel_bias_arg()),
         (7, Some(5), Some(6))
     );
-    let gathers = |g: &Graph| {
-        let (out, gathers) = trimmed_gathers(g);
-        assert!(matches!(out, Op::Attend(_)));
-        gathers
-    };
     // Per-token sinks and bias follow the picked rows.
-    assert_eq!(gathers(&g), 3);
+    assert_eq!(trimmed_gathers(&g, true), 3);
     // Per-head sinks stay whole.
-    assert_eq!(gathers(&biased_step(f32s([Heads], Replicated))), 2);
+    let per_head = biased_step(f32s([Heads], Replicated));
+    assert_eq!(trimmed_gathers(&per_head, true), 2);
 }
 
 #[test]
@@ -483,7 +477,7 @@ fn slot_bias_infer() {
     assert_eq!(placed(packed, packed_op), Err(ErrorKind::Value));
     // Trim keeps slot_bias whole and round-trips through JSON.
     let roles = [Role::Slots, Role::FramePositions, Role::SlotBias];
-    assert_eq!(trimmed_gathers(&step(tys, ragged, &roles)).1, 1);
+    assert_eq!(trimmed_gathers(&step(tys, ragged, &roles), false), 1);
 }
 
 #[test]

@@ -173,6 +173,7 @@ for offline analysis.
 <tr><td colspan="3">&emsp;<a href="engine/gpu"><b>gpu/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/gpu/ax8860">ax8860/</a></td><td>tessera-ax8860</td><td>AX8860P NPU codebooks, LUT transcoders, dispatch planner, and runners</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/gpu/ax8860-kernels">ax8860-kernels/</a></td><td>tessera-ax8860-kernels</td><td>Embedded AX8860P Neutron v7 model kernel sources</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/gpu/ax8860-rt">ax8860-rt/</a></td><td>tessera-ax8860-rt</td><td>Shared AX8860P NPU runtime, C2C ring, AXCL bridge, and packers</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/gpu/dl">dl/</a></td><td>tessera-dl</td><td>dlopen for the runtimes that load at run time</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/gpu/gpukit">gpukit/</a></td><td>tessera-gpukit</td><td>The GPU runtimes tessera loads at run time: pipelines and buffers</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/gpu/platform">platform/</a></td><td>tessera-platform</td><td>Plain hardware description: platforms, limits and the per-architecture table</td></tr>

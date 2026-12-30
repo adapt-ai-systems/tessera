@@ -2628,6 +2628,7 @@ dependencies = [
  "open-ax8860-tinyc",
  "serde_json",
  "tessera-ax8860-kernels",
+ "tessera-ax8860-rt",
  "tessera-gpukit",
  "tessera-mem",
 ]
@@ -2647,6 +2648,16 @@ dependencies = [
  "tessera-graph",
  "tessera-lower",
  "tessera-testkit",
+]
+
+[[package]]
+name = "tessera-ax8860-rt"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "open-ax8860-tinyc",
+ "tessera-ax8860-kernels",
+ "tessera-dl",
 ]
 
 [[package]]
@@ -3847,6 +3858,7 @@ dependencies = [
  "objc2-metal",
  "open-ax8860-tinyc",
  "serde_json",
+ "tessera-ax8860-rt",
  "tessera-dl",
  "tessera-platform",
  "tessera-registry",

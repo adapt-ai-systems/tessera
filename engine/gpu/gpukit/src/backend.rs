@@ -33,15 +33,26 @@ pub fn available() -> Option<Backend> {
     if cfg!(target_os = "macos") {
         return Some(Backend::Metal);
     }
-    // Runtimes load only at dispatch, unless both are built.
-    match (cfg!(feature = "cuda"), cfg!(feature = "rocm")) {
-        (true, true) if !cuda_ready() && rocm_ready() => Some(Backend::Rocm),
-        (true, _) => Some(Backend::Cuda),
-        (false, true) => Some(Backend::Rocm),
-        (false, false) if cfg!(feature = "intel") => Some(Backend::Intel),
-        (false, false) if cfg!(feature = "ax8860") => Some(Backend::Ax8860),
-        (false, false) => None,
+    let built_list = [
+        (cfg!(feature = "cuda"), Backend::Cuda),
+        (cfg!(feature = "rocm"), Backend::Rocm),
+        (cfg!(feature = "intel"), Backend::Intel),
+        (cfg!(feature = "ax8860"), Backend::Ax8860),
+    ];
+    let count = built_list.iter().filter(|(on, _)| *on).count();
+    if count == 0 {
+        return None;
     }
+    if count == 1 {
+        return built_list.iter().find(|(on, _)| *on).map(|(_, b)| *b);
+    }
+    // Probe built runtimes in priority order when multiple exist.
+    for &(on, backend) in &built_list {
+        if on && ready(backend) {
+            return Some(backend);
+        }
+    }
+    built_list.iter().find(|(on, _)| *on).map(|(_, b)| *b)
 }
 
 /// Whether `backend` can run kernels here.
@@ -100,7 +111,7 @@ fn present(backend: Backend) -> bool {
         Backend::Rocm => any(&["/dev/kfd"]),
         // Common Intel display devices must not stop a CPU run.
         Backend::Intel => false,
-        Backend::Ax8860 => any(&["/opt/lib/libax_interpreter.so"]),
+        Backend::Ax8860 => ax8860_present(),
     }
 }
 
@@ -215,4 +226,35 @@ fn parse_cuda_arch(target: &str) -> Option<(u32, u32, &'static str)> {
 #[allow(clippy::disallowed_methods, reason = "the one variable tests read")]
 fn ci() -> bool {
     std::env::var_os("CI").is_some()
+}
+
+/// Detects on-chip AX8860P or host AXCL PCIe runtime files.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "AXCL_LIB_PATH locates the host vendor runtime library"
+)]
+fn ax8860_present() -> bool {
+    const PATHS: &[&str] = &[
+        "/opt/lib/libax_interpreter.so",
+        "/usr/lib/libax_interpreter.so",
+        "/opt/lib/libax_engine.so",
+        "/usr/lib/libaxcl_rt.so",
+        "/usr/local/axhelix/lib/libaxcl_rt.so",
+    ];
+    if PATHS.iter().any(|p| std::path::Path::new(p).exists()) {
+        return true;
+    }
+    if let Some(p) = std::env::var_os("AXCL_LIB_PATH")
+        && std::path::Path::new(&p).exists()
+    {
+        return true;
+    }
+    if let Ok(rd) = std::fs::read_dir("/dev") {
+        for entry in rd.flatten() {
+            if entry.file_name().to_string_lossy().starts_with("axcl") {
+                return true;
+            }
+        }
+    }
+    false
 }

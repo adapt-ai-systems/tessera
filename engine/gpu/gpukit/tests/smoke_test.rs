@@ -198,3 +198,8 @@ fn overlap_lane_work_sync() {
 
 #[cfg(feature = "rocm")]
 smoke!(rocm);
+
+#[cfg(feature = "ax8860")]
+use tessera_gpukit::ax8860::{RemoteMap, SignalBlock};
+#[cfg(feature = "ax8860")]
+const _: Option<(RemoteMap, SignalBlock)> = None;

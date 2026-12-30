@@ -41,29 +41,13 @@ pub(crate) fn resident_source() -> &'static str {
     tessera_ax8860_kernels::QWEN4_RESIDENT
 }
 
-/// Parses a resident kernel source with embedded includes.
-pub(crate) fn parse_resident(src: &str) -> Result<ax_tinyc::compile::Source, String> {
-    ax_tinyc::compile::Source::with_files(src, &tessera_ax8860_kernels::read_kernel)
-}
-
-/// Compiles kernel source and extracts its raw `.neu` payload.
-pub(crate) fn compile_neu(src: &str, defs: &[&str]) -> Result<Vec<u8>, String> {
-    let parsed = parse_resident(src)?;
-    let module = parsed.module(defs)?;
-    let axmodel = ax_tinyc::asm::write_axmodel(&module)?;
-    let span = ax_tinyc::axmodel::find_dot_neu_span(&axmodel)?;
-    Ok(axmodel[span.offset..span.offset + span.len].to_vec())
-}
-
-#[inline(always)]
-pub(crate) fn encode_addr(phy: u64) -> [i32; 2] {
-    if phy == 0 {
-        return [0, 0];
-    }
-    debug_assert_eq!(phy & 31, 0, "address {phy:#x} not 32-byte aligned");
-    let q = phy >> 5;
-    [q as i32, (q >> 32) as i32]
-}
+#[cfg(any(feature = "ax8860", test))]
+pub(crate) use tessera_ax8860_rt::cmm::encode_addr;
+#[cfg(any(feature = "ax8860", test))]
+pub(crate) use tessera_ax8860_rt::doorbell::compile_neu;
+#[cfg(any(feature = "ax8860", test))]
+pub(crate) use tessera_ax8860_rt::doorbell::select_slots;
+pub(crate) use tessera_ax8860_rt::doorbell::{CmdLayout, parse_resident};
 
 /// Computes the 6-flag `qsa_attend` mask and active column count.
 #[inline]
@@ -91,52 +75,6 @@ pub(crate) fn qsa_flags(
         }
     }
     (flags, nf, cols)
-}
-
-/// Maps `n_unique` experts to 3-segment bitmask and ascending slots.
-#[inline]
-pub(crate) fn select_slots(n_unique: usize, max_blocks: usize) -> (u32, [usize; B32_SLOTS], usize) {
-    let (a, b, c) = (n_unique % 8, (n_unique % 32) / 8, n_unique / 32);
-    assert!(
-        n_unique >= 1 && c <= max_blocks,
-        "n_unique={n_unique} exceeds max_blocks={max_blocks}"
-    );
-    let mut slots = [0usize; B32_SLOTS];
-    let (mut mask, mut ns) = (0u32, 0usize);
-    if a > 0 {
-        mask |= 1u32 << (a - 1);
-        for s in 0..a {
-            slots[ns] = s;
-            ns += 1;
-        }
-    }
-    if b > 0 {
-        mask |= 1u32 << (6 + b);
-        for s in 7..(7 + 8 * b) {
-            slots[ns] = s;
-            ns += 1;
-        }
-    }
-    for j in 0..c {
-        mask |= 1u32 << (10 + j);
-        let base = 31 + 32 * j;
-        for s in base..(base + 32) {
-            slots[ns] = s;
-            ns += 1;
-        }
-    }
-    debug_assert_eq!(ns, n_unique);
-    (mask, slots, ns)
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct CmdLayout {
-    pub(crate) select: Vec<usize>,
-    pub(crate) table: usize,
-    pub(crate) rows: usize,
-    pub(crate) n_tensors: usize,
-    pub(crate) flag_word: Option<usize>,
-    pub(crate) flag_count: usize,
 }
 
 #[derive(Clone, Debug)]

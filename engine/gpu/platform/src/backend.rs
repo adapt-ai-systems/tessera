@@ -97,7 +97,7 @@ const FACTS: ByBackend<Facts> = ByBackend([
         name: "ax8860",
         extension: "axmodel",
         define: "TESSERA_AX8860",
-        persistent: false,
+        persistent: true,
         pins: false,
         generated: false,
     },

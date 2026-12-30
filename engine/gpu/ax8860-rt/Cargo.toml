@@ -1,0 +1,19 @@
+[package]
+name = "tessera-ax8860-rt"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Shared AX8860P NPU runtime, C2C ring, AXCL bridge, and packers"
+
+[features]
+default = []
+ax8860 = ["tessera-dl/ax8860"]
+
+[dependencies]
+ax_tinyc = { package = "open-ax8860-tinyc", version = "0.7.0" }
+tessera-ax8860-kernels = { workspace = true }
+tessera-dl = { workspace = true, features = ["ax8860"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

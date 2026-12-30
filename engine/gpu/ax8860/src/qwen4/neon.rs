@@ -96,37 +96,62 @@ pub(super) unsafe fn softmax_row(sc: &mut [f32], lim: usize, n_tot: usize, max_v
     }
 }
 
-#[inline]
-pub(crate) unsafe fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+#[inline(always)]
+unsafe fn load_f32x16(p: *const f32) -> [float32x4_t; 4] {
     unsafe {
-        let (n, pa, pb) = (a.len(), a.as_ptr(), b.as_ptr());
-        let (mut s0, mut s1, mut s2, mut s3) = (
-            vdupq_n_f32(0.0),
-            vdupq_n_f32(0.0),
-            vdupq_n_f32(0.0),
-            vdupq_n_f32(0.0),
-        );
-        let mut i = 0usize;
-        while i + 16 <= n {
-            s0 = vfmaq_f32(s0, vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
-            s1 = vfmaq_f32(s1, vld1q_f32(pa.add(i + 4)), vld1q_f32(pb.add(i + 4)));
-            s2 = vfmaq_f32(s2, vld1q_f32(pa.add(i + 8)), vld1q_f32(pb.add(i + 8)));
-            s3 = vfmaq_f32(s3, vld1q_f32(pa.add(i + 12)), vld1q_f32(pb.add(i + 12)));
-            i += 16;
-        }
-        let mut s = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
-        while i + 4 <= n {
-            s = vfmaq_f32(s, vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
-            i += 4;
-        }
-        let mut acc = vaddvq_f32(s);
-        while i < n {
-            acc += *pa.add(i) * *pb.add(i);
-            i += 1;
-        }
-        acc
+        [
+            vld1q_f32(p),
+            vld1q_f32(p.add(4)),
+            vld1q_f32(p.add(8)),
+            vld1q_f32(p.add(12)),
+        ]
     }
 }
+
+#[inline(always)]
+unsafe fn load_bf16x16(p: *const u16) -> [float32x4_t; 4] {
+    unsafe {
+        let (v0, v1) = bf16x8_to_f32(vld1q_u16(p));
+        let (v2, v3) = bf16x8_to_f32(vld1q_u16(p.add(8)));
+        [v0, v1, v2, v3]
+    }
+}
+
+macro_rules! neon_dot16 {
+    ($name:ident, $t:ty, $load:ident, $cvt:expr) => {
+        #[inline]
+        pub(crate) unsafe fn $name(a: &[$t], b: &[$t]) -> f32 {
+            unsafe {
+                let (n, pa, pb) = (a.len(), a.as_ptr(), b.as_ptr());
+                let (mut s0, mut s1, mut s2, mut s3) = (
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                );
+                let mut i = 0usize;
+                while i + 16 <= n {
+                    let [a0, a1, a2, a3] = $load(pa.add(i));
+                    let [b0, b1, b2, b3] = $load(pb.add(i));
+                    s0 = vfmaq_f32(s0, a0, b0);
+                    s1 = vfmaq_f32(s1, a1, b1);
+                    s2 = vfmaq_f32(s2, a2, b2);
+                    s3 = vfmaq_f32(s3, a3, b3);
+                    i += 16;
+                }
+                let mut acc = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+                while i < n {
+                    acc += ($cvt)(*pa.add(i)) * ($cvt)(*pb.add(i));
+                    i += 1;
+                }
+                acc
+            }
+        }
+    };
+}
+
+neon_dot16!(dot_f32, f32, load_f32x16, |v| v);
+neon_dot16!(dot_bf16, u16, load_bf16x16, bf16_to_f32);
 
 #[inline]
 pub(crate) unsafe fn axpy_bf16(dst: &mut [f32], src: &[u16], alpha: f32) {
@@ -198,37 +223,6 @@ pub(crate) unsafe fn dot_bf16_f32(w: &[u16], x: &[f32]) -> f32 {
         let mut acc = vaddvq_f32(vaddq_f32(s0, s1));
         while i < n {
             acc += bf16_to_f32(*pw.add(i)) * *px.add(i);
-            i += 1;
-        }
-        acc
-    }
-}
-
-#[inline]
-pub(crate) unsafe fn dot_bf16(a: &[u16], b: &[u16]) -> f32 {
-    unsafe {
-        let (n, pa, pb) = (a.len(), a.as_ptr(), b.as_ptr());
-        let (mut s0, mut s1, mut s2, mut s3) = (
-            vdupq_n_f32(0.0),
-            vdupq_n_f32(0.0),
-            vdupq_n_f32(0.0),
-            vdupq_n_f32(0.0),
-        );
-        let mut i = 0usize;
-        while i + 16 <= n {
-            let (a0, a1) = bf16x8_to_f32(vld1q_u16(pa.add(i)));
-            let (b0, b1) = bf16x8_to_f32(vld1q_u16(pb.add(i)));
-            let (a2, a3) = bf16x8_to_f32(vld1q_u16(pa.add(i + 8)));
-            let (b2, b3) = bf16x8_to_f32(vld1q_u16(pb.add(i + 8)));
-            s0 = vfmaq_f32(s0, a0, b0);
-            s1 = vfmaq_f32(s1, a1, b1);
-            s2 = vfmaq_f32(s2, a2, b2);
-            s3 = vfmaq_f32(s3, a3, b3);
-            i += 16;
-        }
-        let mut acc = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
-        while i < n {
-            acc += bf16_to_f32(*pa.add(i)) * bf16_to_f32(*pb.add(i));
             i += 1;
         }
         acc

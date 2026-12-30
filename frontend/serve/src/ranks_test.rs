@@ -214,6 +214,8 @@ fn mentat_flags() {
     while let (Some(k), Some(v)) = (args.next(), args.next()) {
         assert!(o.flag(k, v.into()).is_some(), "{k}");
     }
+    let round = |o: &Options| o.ranks.round_limit().get().map(|d| d.as_secs());
+    assert!(round(&o).is_none() && set(&mut o, "--join-timeout", "900") && round(&o) == Some(900));
     assert!(!o.ranks.alone() && o.ranks.count() == 4 && o.ranks.validate_mentat().is_ok());
     assert!(o.flag("--rank", "0".into()).is_some() && o.ranks.validate_mentat().is_err());
     let mut env_r = Ranks::default();
@@ -350,6 +352,9 @@ fn syncs_memory_checks_config() {
         ("kv_cache_tokens", |o| o.kv_cache_tokens = Some(4046848)),
         ("kv_dtype", |o| o.kv_dtype = Some("bf16".into())),
         ("clamp_kv", |o| o.clamp_kv = true),
+        ("sum_wire", |o| o.ranks.flag("--sum-wire", "f32").unwrap()),
+        ("parts", |o| o.ranks.flag("--parts", "1,3").unwrap()),
+        ("moe", |o| o.ranks.flag("--moe", "tp").unwrap()),
     ] {
         let mut o1 = base();
         mutate(&mut o1);

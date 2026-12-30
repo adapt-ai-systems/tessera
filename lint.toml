@@ -161,7 +161,6 @@ crate_test_limits = [
     { path = "tools/parity/cases/", max = 39, reason = "Measured 39. Target 15." },
     { path = "tools/publish/", max = 14, reason = "Frozen at measured 14. Target 15." },
     { path = "tools/ranks/", max = 24, reason = "Measured 24. Target 15." },
-    { path = "tools/rowpack/", max = 14, reason = "Measured 14. Target 15." },
 ]
 
 # Steps of non-blank lines in a run of line shapes, and the most

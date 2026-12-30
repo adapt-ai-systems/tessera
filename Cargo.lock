@@ -1630,9 +1630,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "open-ax8860-tinyc"
-version = "0.2.2"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "387b3d0bb49fb51b4b81717bf7c6c216eddc4161135a093889e55066a3b62de3"
+checksum = "c847ffc9ab0c2d51c9cac96333bace19c19eb4d7e00f8a3c555bcf992bd4d318"
 dependencies = [
  "flatbuffers",
 ]
@@ -2607,7 +2607,6 @@ version = "0.1.0"
 name = "tessera-ax8860"
 version = "0.1.0"
 dependencies = [
- "libc",
  "open-ax8860-tinyc",
  "serde_json",
  "tessera-gpukit",

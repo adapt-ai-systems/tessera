@@ -9,9 +9,9 @@ use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::Graph;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, Load, Pins};
-use tessera_lower::{COMMIT, Device, Limits, PEEK, lower};
+use tessera_lower::{COMMIT, Device, Limits, PEEK, Settings, lower};
 use tessera_rule_cases::testing::assert_bad_knobs;
-use tessera_rule_cases::testing::cuda::{cuda_runner, find_step, with_knobs};
+use tessera_rule_cases::testing::cuda::{cuda_settings, find_step, with_knobs};
 use tessera_rule_cases::testing::indexer::group_index_graph;
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, fill_bf16};
@@ -54,6 +54,16 @@ fn group_index_long_context() {
             find_step(&plan, name);
         }
     }
+}
+
+fn fp16_runner(g: &Graph, sizes: &[(DimName, u64)]) -> Option<(Settings, Platform)> {
+    let settings = cuda_settings()?;
+    let probe = lower(g, 0, sizes, &Device::guess(&settings)).unwrap();
+    let platform = open(probe, &settings).unwrap().platform();
+    platform
+        .fp16_tile()
+        .is_some()
+        .then_some((settings, platform))
 }
 
 fn index_feeds(heads: u64, rng: &mut Noise, fixed: [&Tensor; 2], ids: &[Vec<u32>]) -> Vec<Tensor> {
@@ -113,12 +123,6 @@ fn check_group_index_parity(
     eps: f32,
     csa_scores: Option<bool>,
 ) {
-    let Some((settings, platform)) = cuda_runner() else {
-        return;
-    };
-    if platform.fp16_tile().is_none() {
-        return;
-    }
     let csa = csa_scores.is_some();
     let (seqs, ctx, group_topk) = (2u64, 384u64, 6u64);
     let cand_topk = if csa { 27usize } else { 24 };
@@ -140,6 +144,9 @@ fn check_group_index_parity(
         g.entries[0].inputs[5].ty.shape.0.insert(0, 2.into());
     }
     let sizes = |rows: usize| [(Rows, rows as u64), (Seqs, seqs), (Context, ctx)];
+    let Some((settings, platform)) = fp16_runner(&g, &sizes(1)) else {
+        return;
+    };
     let mut pins = Pins::default().kept(kept_form);
     pins.activations = BF16_FORM;
     let mut dev = Device::guess(&settings).on(platform).pinned(pins);
@@ -148,7 +155,6 @@ fn check_group_index_parity(
             .parse(&format!("fast_group_index:bf16_scores={}", u8::from(bf16)))
             .unwrap();
     }
-
     let mut rng = Noise(9001);
     let ape = fill_bf16(vec![RATIO as usize, DIM as usize], &mut rng, 0.25);
     let kn_shape = if csa {
@@ -166,7 +172,6 @@ fn check_group_index_parity(
         let (want, got) = (want[0].indices().unwrap(), got[0].indices().unwrap());
         check_candidates(&want, &got, inputs[6].len(), cand_topk, tag, min_overlap);
     };
-
     // Single-slot, multi-chunk, and mixed-slot prefill parity.
     let cases: Vec<(&str, Vec<u32>, Vec<u32>)> = vec![
         ("single_slot_48", vec![0u32; 48], (0u32..48).collect()),
@@ -185,7 +190,6 @@ fn check_group_index_parity(
         let mut r = open(plan, &settings).unwrap();
         check(r.as_mut(), &mut Store::default(), &inputs, tag);
     }
-
     // Multi-step boundary prefill and decode.
     let rows = 22usize; // Non-multiple of 4 spans raw_state boundary.
     let mut r = open(lower(&g, 0, &sizes(rows), &dev).unwrap(), &settings).unwrap();
@@ -329,12 +333,10 @@ fn group_tree_cuda_parity() {
             find_step(&plan, "fast_group_tree_pool");
         }
     }
-    let Some((settings, platform)) = cuda_runner() else {
+    let g0 = tree_index_graph(32, 256, 6, 24);
+    let Some((settings, platform)) = fp16_runner(&g0, &tree_sizes(1, false)) else {
         return;
     };
-    if platform.fp16_tile().is_none() {
-        return;
-    }
     for (heads, kept_form, min_ov) in [
         (32u64, BF16_FORM, 0.99),
         (32, FP8_FORM, 0.95),

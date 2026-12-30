@@ -27,6 +27,15 @@ fn token_port<const N: usize>(dims: [tessera_graph::DimName; N]) -> Port {
     }
 }
 
+fn row_port(role: Role) -> Port {
+    Port {
+        role,
+        ty: TensorType::new([Rows], DType::U32),
+    }
+}
+
+type Form = &'static dyn Stored;
+
 fn idx_model_rows(heads: u64, dim: u64, max_ctx: u64, max_rows: u64) -> Model {
     Model::new(vec![
         Dim::fixed(Hidden, 1),
@@ -44,21 +53,14 @@ fn idx_model(heads: u64, dim: u64, max_ctx: u64) -> Model {
 
 fn build_step_graph_rows(heads: u64, dim: u64, max_ctx: u64, max_rows: u64, causal: bool) -> Graph {
     let model = idx_model_rows(heads, dim, max_ctx, max_rows);
-    let u32_row = TensorType::new([Rows], DType::U32);
     let [q, k, w, slots, positions] = model.entry(
         EntryKind::Step,
         [
             token_port([Rows, Heads, HeadDim]),
             token_port([Rows, HeadDim]),
             token_port([Rows, Hidden, Heads]),
-            Port {
-                role: Role::Slots,
-                ty: u32_row.clone(),
-            },
-            Port {
-                role: Role::Positions,
-                ty: u32_row,
-            },
+            row_port(Role::Slots),
+            row_port(Role::Positions),
         ],
     );
     let cache = model.kept(TensorType::new([Seqs, Context, HeadDim], DType::F32));
@@ -114,19 +116,9 @@ fn assert_close_scores(got: &[f32], want: &[f32], tol: f32, tag: &str) {
 
 #[test]
 fn indexer_metal_ragged_matches() {
-    let Some(settings) = metal() else {
-        return;
-    };
+    let Some(settings) = metal() else { return };
     let mut draws = Noise(131);
-    type RaggedCase = (
-        u64,
-        u64,
-        bool,
-        &'static dyn Stored,
-        &'static dyn Stored,
-        f32,
-    );
-    let cases: &[RaggedCase] = &[
+    let cases: &[(u64, u64, bool, Form, Form, f32)] = &[
         (4, 128, true, F32_FORM, F32_FORM, 1e-3),
         (4, 128, true, BF16_FORM, BF16_FORM, 0.5),
         (4, 128, true, F32_FORM, FP8_FORM, 1.5),
@@ -178,9 +170,7 @@ fn indexer_metal_ragged_matches() {
 
 #[test]
 fn indexer_metal_whole_matches() {
-    let Some(settings) = metal() else {
-        return;
-    };
+    let Some(settings) = metal() else { return };
     let mut draws = Noise(137);
     for (heads, dim, mask) in [
         (4u64, 128u64, Some(Mask::Causal)),
@@ -314,14 +304,11 @@ fn knobs_scoped_rows_chip() {
 
 #[test]
 fn knobs_tuned_parity() {
-    let Some(settings) = metal() else {
-        return;
-    };
+    let Some(settings) = metal() else { return };
     let mut draws = Noise(277);
     let g = build_step_graph(48, 128, 300, true);
-    let seqs = 2usize;
     let steps = [(0u32, 64u32), (64, 64), (128, 9), (137, 1)];
-    for (kv_form, tol) in [(F32_FORM as &'static dyn Stored, 1e-3f32), (BF16_FORM, 0.5)] {
+    for (kv_form, tol) in [(F32_FORM as Form, 1e-3f32), (BF16_FORM, 0.5)] {
         for spec in [
             "indexer_metal:tile_keys=64",
             "indexer_metal:tile_keys=128",
@@ -330,22 +317,10 @@ fn knobs_tuned_parity() {
             let mut store = Store::default();
             let mut runner = None;
             for (start, cnt) in steps {
-                let n = cnt as usize;
-                let slots = vec![0u32; n];
-                let positions: Vec<u32> = (start..start + cnt).collect();
-                let inputs = [
-                    draws.tensor(vec![n, 48, 128]),
-                    draws.tensor(vec![n, 128]),
-                    draws.tensor(vec![n, 1, 48]),
-                    Tensor::u32(vec![n], slots),
-                    Tensor::u32(vec![n], positions),
-                ];
+                let (slots, pos) = rows(&[(0, start, cnt)]);
+                let (inputs, n, furthest) = step_inputs(&mut draws, 48, 128, slots, pos);
                 let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-                let sizes = [
-                    (Seqs, seqs as u64),
-                    (Rows, n as u64),
-                    (Context, (start + cnt) as u64),
-                ];
+                let sizes = [(Seqs, 2), (Rows, n as u64), (Context, furthest)];
                 let mut dev = Device::guess(&settings)
                     .favoring("indexer_metal")
                     .pinned(Pins::default().kept(kv_form));
@@ -388,11 +363,8 @@ fn group_index_dispatch() {
 
 #[test]
 fn group_index_parity() {
-    let Some(settings) = metal() else {
-        return;
-    };
-    type Case = (u64, u64, u64, u64, &'static dyn Layout, &'static dyn Stored);
-    let cases: &[Case] = &[
+    let Some(settings) = metal() else { return };
+    let cases: &[(u64, u64, u64, u64, &'static dyn Layout, Form)] = &[
         (16, 128, 8, 32, kept::DENSE, F32_FORM),
         (16, 128, 8, 32, &kept::PAGED16, BF16_FORM),
         (16, 128, 8, 32, &kept::PAGED16, FP8_FORM),
@@ -465,7 +437,6 @@ fn group_index_parity() {
 
 fn build_tree_idx_graph(heads: u64, dim: u64, max_ctx: u64) -> Graph {
     let model = idx_model(heads, dim, max_ctx);
-    let row_u32 = TensorType::new([Rows], DType::U32);
     let meta_ty = TensorType::new(vec![Rows.into(), 3u64.into()], DType::U32);
     let [q, k, w, slots, positions, meta] = model.entry(
         EntryKind::Step,
@@ -473,14 +444,8 @@ fn build_tree_idx_graph(heads: u64, dim: u64, max_ctx: u64) -> Graph {
             token_port([Rows, Heads, HeadDim]),
             token_port([Rows, HeadDim]),
             token_port([Rows, Hidden, Heads]),
-            Port {
-                role: Role::Slots,
-                ty: row_u32.clone(),
-            },
-            Port {
-                role: Role::Positions,
-                ty: row_u32,
-            },
+            row_port(Role::Slots),
+            row_port(Role::Positions),
             Port {
                 role: Role::TreeMeta,
                 ty: meta_ty,
@@ -509,15 +474,7 @@ fn tree_indexer_metal_matches() {
     }
     let Some(settings) = metal() else { return };
     let mut draws = Noise(523);
-    type Case = (
-        u64,
-        u64,
-        &'static dyn Stored,
-        &'static dyn Stored,
-        &'static dyn Layout,
-        f32,
-    );
-    let cases: &[Case] = &[
+    let cases: &[(u64, u64, Form, Form, &'static dyn Layout, f32)] = &[
         (4, 128, F32_FORM, F32_FORM, kept::DENSE, 1e-3),
         (4, 128, BF16_FORM, BF16_FORM, &kept::PAGED16, 0.5),
         (4, 128, F32_FORM, FP8_FORM, &kept::PAGED16, 1.5),
@@ -567,20 +524,12 @@ fn tree_indexer_metal_matches() {
             let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
             let mut dev = Device::guess(&settings).pinned(pins.clone());
             dev.kept = layout;
-            let plan = lower(
-                &g,
-                0,
-                &[(Seqs, 4), (Rows, n as u64), (Context, furthest)],
-                &dev,
-            )
-            .unwrap();
+            let sizes = [(Seqs, 4), (Rows, n as u64), (Context, furthest)];
+            let plan = lower(&g, 0, &sizes, &dev).unwrap();
             assert!(has(&plan, "tree_indexer_metal"));
             let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
-            let tag = format!(
-                "tree h={heads} d={dim} {} {}",
-                kv_form.name(),
-                layout.name()
-            );
+            let (form, lay) = (kv_form.name(), layout.name());
+            let tag = format!("tree h={heads} d={dim} {form} {lay}");
             assert_close_scores(got.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
         }
     }
@@ -595,56 +544,34 @@ fn tx_dispatch_on_metal4() {
     let sizes = [(Seqs, 4), (Rows, 512), (Context, 131_072)];
     let entry = |dev: &Device, gr: &Graph, sz: &[(tessera_graph::DimName, u64)], k: &str| {
         let p = lower(gr, 0, sz, dev).unwrap();
-        rule_step(&p, k, Some(k))
-            .kernel
-            .source()
-            .entry()
-            .to_string()
+        let src = rule_step(&p, k, Some(k)).kernel.source();
+        src.entry().to_string()
     };
-    for (k_form, w_tx, w_qt) in [
-        (
-            BF16_FORM as &'static dyn Stored,
-            "idx_tx_128_bf16",
-            "idx_qt_128_bf16",
-        ),
-        (F16_FORM, "idx_tx_128_f16", "idx_qt_128_f16"),
-        (FP8_FORM, "idx_tx_128_fp8", "idx_qt_128_fp8"),
-    ] {
+    for (k_form, sfx) in [(BF16_FORM as Form, "bf16"), (F16_FORM, "f16"), (FP8_FORM, "fp8")] {
         let dev = Device::guess(&host())
             .on(m5.clone())
             .pinned(Pins::default().kept(k_form));
-        assert_eq!(entry(&dev, &g, &sizes, "indexer_metal"), w_tx);
+        let tx = entry(&dev, &g, &sizes, "indexer_metal");
+        assert_eq!(tx, format!("idx_tx_128_{sfx}"));
         let mut d = dev.clone();
         d.knobs.parse("indexer_metal:tx_min_rows=999999").unwrap();
-        assert_eq!(entry(&d, &g, &sizes, "indexer_metal"), w_qt);
+        let qt = entry(&d, &g, &sizes, "indexer_metal");
+        assert_eq!(qt, format!("idx_qt_128_{sfx}"));
     }
     let gt = build_tree_idx_graph(8, 128, 256);
     let dev_t = Device::guess(&host())
         .on(m5)
         .pinned(Pins::default().kept(FP8_FORM));
-    assert_eq!(
-        entry(
-            &dev_t,
-            &gt,
-            &[(Seqs, 4), (Rows, 16), (Context, 64)],
-            "tree_indexer_metal"
-        ),
-        "tidx_tx_128_fp8"
-    );
+    let tree_sizes = [(Seqs, 4), (Rows, 16), (Context, 64)];
+    let tree = entry(&dev_t, &gt, &tree_sizes, "tree_indexer_metal");
+    assert_eq!(tree, "tidx_tx_128_fp8");
 }
 
 #[test]
 fn indexer_metal_tx_parity() {
-    let Some(settings) = metal() else {
-        return;
-    };
+    let Some(settings) = metal() else { return };
     let mut draws = Noise(733);
-    let (f32f, bf, f16, fp8) = (
-        F32_FORM as &dyn Stored,
-        BF16_FORM as &dyn Stored,
-        F16_FORM as &dyn Stored,
-        FP8_FORM as &dyn Stored,
-    );
+    let [f32f, bf, f16, fp8]: [Form; 4] = [F32_FORM, BF16_FORM, F16_FORM, FP8_FORM];
     let (dn, pg) = (kept::DENSE as &dyn Layout, &kept::PAGED16 as &dyn Layout);
     let cases = [
         (4, 128, bf, fp8, dn, 1.5, "tile_keys=256"),
@@ -678,13 +605,8 @@ fn indexer_metal_tx_parity() {
                 .pinned(pins.clone());
             dev.kept = layout;
             dev.knobs.parse(&format!("indexer_metal:{knob}")).unwrap();
-            let plan = lower(
-                &g,
-                0,
-                &[(Seqs, 4), (Rows, n as u64), (Context, furthest)],
-                &dev,
-            )
-            .unwrap();
+            let sizes = [(Seqs, 4), (Rows, n as u64), (Context, furthest)];
+            let plan = lower(&g, 0, &sizes, &dev).unwrap();
             let st = rule_step(&plan, "indexer_metal", Some("indexer_metal"));
             if dev.platform.limits.tensor_ops {
                 assert!(st.kernel.source().entry().starts_with("idx_tx"));

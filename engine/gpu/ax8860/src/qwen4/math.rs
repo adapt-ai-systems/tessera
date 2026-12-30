@@ -84,6 +84,21 @@ pub(crate) fn apply_rope(head: &mut [f32], cos_t: &[f32], sin_t: &[f32]) {
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn dot_scalar<A: Copy, B: Copy>(
+    a: &[A],
+    b: &[B],
+    fa: impl Fn(A) -> f32,
+    fb: impl Fn(B) -> f32,
+) -> f32 {
+    let mut s = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        s += fa(x) * fb(y);
+    }
+    s
+}
+
 #[inline]
 pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "aarch64")]
@@ -91,13 +106,7 @@ pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         unsafe { neon::dot_f32(a, b) }
     }
     #[cfg(not(target_arch = "aarch64"))]
-    {
-        let mut s = 0.0f32;
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            s += x * y;
-        }
-        s
-    }
+    dot_scalar(a, b, |x| x, |y| y)
 }
 
 #[inline]
@@ -136,13 +145,7 @@ pub(crate) fn dot_bf16_f32(w: &[u16], x: &[f32]) -> f32 {
         unsafe { neon::dot_bf16_f32(w, x) }
     }
     #[cfg(not(target_arch = "aarch64"))]
-    {
-        let mut s = 0.0f32;
-        for (&wb, &v) in w.iter().zip(x.iter()) {
-            s += bf16_to_f32(wb) * v;
-        }
-        s
-    }
+    dot_scalar(w, x, bf16_to_f32, |v| v)
 }
 
 #[inline]
@@ -152,13 +155,7 @@ pub(crate) fn dot_bf16(a: &[u16], b: &[u16]) -> f32 {
         unsafe { neon::dot_bf16(a, b) }
     }
     #[cfg(not(target_arch = "aarch64"))]
-    {
-        let mut s = 0.0f32;
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            s += bf16_to_f32(x) * bf16_to_f32(y);
-        }
-        s
-    }
+    dot_scalar(a, b, bf16_to_f32, bf16_to_f32)
 }
 
 #[inline]
@@ -363,6 +360,17 @@ pub(crate) fn top8_scores(logits: &[f32]) -> [(usize, f32); 8] {
     top
 }
 
+#[inline(always)]
+pub(super) fn min_slot(slot_top: &[(u32, f32); 16]) -> (f32, usize) {
+    let (mut mv, mut mp) = (slot_top[0].1, 0usize);
+    for (j, &(_, v)) in slot_top.iter().enumerate().skip(1) {
+        if v < mv {
+            (mv, mp) = (v, j);
+        }
+    }
+    (mv, mp)
+}
+
 #[inline]
 pub(crate) fn top16_bf16(logits: &[u16], row_start: usize, slot_top: &mut [(u32, f32); 16]) {
     #[cfg(target_arch = "aarch64")]
@@ -371,23 +379,12 @@ pub(crate) fn top16_bf16(logits: &[u16], row_start: usize, slot_top: &mut [(u32,
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let (mut min_v, mut min_p) = (slot_top[0].1, 0usize);
-        for j in 1..16 {
-            if slot_top[j].1 < min_v {
-                (min_v, min_p) = (slot_top[j].1, j);
-            }
-        }
+        let (mut min_v, mut min_p) = min_slot(slot_top);
         for (r, &u) in logits.iter().enumerate() {
             let v = bf16_to_f32(u);
             if v > min_v {
                 slot_top[min_p] = ((row_start + r) as u32, v);
-                let (mut mv, mut mp) = (slot_top[0].1, 0usize);
-                for j in 1..16 {
-                    if slot_top[j].1 < mv {
-                        (mv, mp) = (slot_top[j].1, j);
-                    }
-                }
-                (min_v, min_p) = (mv, mp);
+                (min_v, min_p) = min_slot(slot_top);
             }
         }
     }

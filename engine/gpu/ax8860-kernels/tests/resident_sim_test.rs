@@ -1,0 +1,442 @@
+//! Compilation, residency, cache, and simulator tests for resident specs.
+
+use ax_sim::exec::{ADDRESS_UNIT, Chip, Kernel as SimKernel, Memory};
+use ax_sim::link::{Chips, Fabric};
+use ax_tinyc::asm::ChipAddress;
+use ax_tinyc::f32_to_bf16;
+use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tessera_ax8860_kernels::{
+    CacheKey, DiskCache, KernelKnobs, ModelArchConfig, MoeSpec, ParamValue, Primitive,
+    TINYC_VERSION, compile_primitive, compile_resident, peak_code_bytes, read_kernel,
+    verify_residency,
+};
+
+static TMP_ID: AtomicU64 = AtomicU64::new(1);
+
+fn encode_addr(phy: u64) -> [u32; 2] {
+    let q = phy >> 5;
+    [q as u32, (q >> 32) as u32]
+}
+
+fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    vals.iter()
+        .flat_map(|&v| f32_to_bf16(v).to_le_bytes())
+        .collect()
+}
+
+fn run_single_nvfp4(
+    arch: &ModelArchConfig,
+    knobs: &KernelKnobs,
+    batch: u32,
+    alias: &str,
+    inputs: usize,
+    outputs: usize,
+) {
+    let spec = arch.build_spec(batch, 0, knobs).expect("build spec");
+    let bundle = compile_resident(&spec).expect("compile resident");
+    assert_eq!(bundle.residency.reloads, 0);
+    let cmd = bundle.command(alias).expect("find command");
+    let neu = bundle.to_neu().expect("extract neu");
+    let kernel = SimKernel::new(&neu).expect("load sim kernel");
+
+    let mut mem = Memory::starting_at(0x1000);
+    let alloc = |m: &mut Memory, n: usize| -> u64 {
+        let sz = n.max(64);
+        let (a, _) = m.alloc(sz as u64, ADDRESS_UNIT, false).expect("alloc");
+        m.write(a, &vec![0u8; sz]).expect("zero");
+        a
+    };
+    let words = bundle.commands.words as usize;
+    let cores = knobs.n_cores as usize;
+    let (unused, zero) = (alloc(&mut mem, 32), alloc(&mut mem, 64));
+    let cmd_a = alloc(&mut mem, words * 4);
+    let sh_a = alloc(&mut mem, words * 4);
+    let done_a = alloc(&mut mem, cores * words * 4);
+
+    let x_a = alloc(&mut mem, batch as usize * inputs * 2);
+    let w_a = alloc(&mut mem, outputs * (inputs / 2));
+    let s_a = alloc(&mut mem, outputs * (inputs / 16));
+    let f_a = alloc(&mut mem, outputs * 2);
+    let y_a = alloc(&mut mem, batch as usize * outputs * 2);
+    let tbl_a = alloc(&mut mem, cmd.rows as usize * 8);
+
+    let mut x = vec![0.0f32; batch as usize * inputs];
+    for r in 0..batch as usize {
+        for c in 0..8 {
+            x[r * inputs + c] = (r + 1) as f32;
+        }
+    }
+    mem.write(x_a, &bf16_bytes(&x)).unwrap();
+    mem.write(w_a, &vec![0x22u8; outputs * (inputs / 2)])
+        .unwrap();
+    mem.write(s_a, &vec![0x38u8; outputs * (inputs / 16)])
+        .unwrap();
+    mem.write(f_a, &bf16_bytes(&vec![0.5f32; outputs])).unwrap();
+
+    let mut tbl = vec![0u32; cmd.rows as usize * 2];
+    for (i, &phy) in [x_a, w_a, s_a, f_a, y_a].iter().enumerate() {
+        let [lo, hi] = encode_addr(phy);
+        tbl[2 * i] = lo;
+        tbl[2 * i + 1] = hi;
+    }
+    mem.write(
+        tbl_a,
+        &tbl.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+
+    let mut cw = vec![0u32; words];
+    (cw[0], cw[1], cw[2]) = (1, 0, 7);
+    for &sw in &cmd.select {
+        cw[sw as usize] = 1;
+    }
+    let [tlo, thi] = encode_addr(tbl_a);
+    (cw[cmd.table as usize], cw[cmd.table as usize + 1]) = (tlo, thi);
+    mem.write(
+        cmd_a,
+        &cw.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+
+    let mut args = Vec::new();
+    for reg in kernel.inputs().iter().chain(kernel.outputs()) {
+        args.push(match reg.name.as_str() {
+            "unused" => unused,
+            "command" => cmd_a,
+            "shared" => sh_a,
+            "done" => done_a,
+            _ => zero,
+        });
+    }
+    Chip::default().run(&kernel, &args, &mut mem).expect("sim");
+
+    let mut done_b = vec![0u8; cores * words * 4];
+    mem.read(done_a, &mut done_b).unwrap();
+    for c in 0..cores {
+        let off = (c * words + 2) * 4;
+        assert_eq!(
+            u32::from_le_bytes(done_b[off..off + 4].try_into().unwrap()),
+            7
+        );
+    }
+    let mut y_b = vec![0u8; batch as usize * outputs * 2];
+    mem.read(y_a, &mut y_b).unwrap();
+    for r in 0..batch as usize {
+        let want = f32_to_bf16(4.0 * (r + 1) as f32).to_le_bytes();
+        let row = &y_b[r * outputs * 2..(r + 1) * outputs * 2];
+        assert!(row.as_chunks::<2>().0.iter().all(|&px| px == want));
+    }
+}
+
+#[test]
+fn primitives_model_agnostic() {
+    let banned = ["qwen", "ds41", "deepseek", "glm"];
+    for &prim in Primitive::ALL {
+        assert_eq!(Primitive::from_name(prim.file_name()), Some(prim));
+        assert_eq!(Primitive::from_name(prim.path()), Some(prim));
+        let src = read_kernel(prim.path()).expect("read by path");
+        assert_eq!(read_kernel(prim.file_name()).expect("read by file"), src);
+        let lower = src.to_ascii_lowercase();
+        for term in banned {
+            assert!(!lower.contains(term), "{} mentions {term}", prim.path());
+        }
+    }
+    let mxfp8 = compile_primitive(
+        Primitive::ProductMxfp8,
+        &[
+            ("n_cores", ParamValue::from(4u32)),
+            ("batch", ParamValue::from(1u32)),
+            ("inputs", ParamValue::from(512u32)),
+            ("outputs", ParamValue::from(512u32)),
+        ],
+    )
+    .expect("compile product_mxfp8");
+    assert!(peak_code_bytes(&mxfp8) > 0);
+}
+
+#[test]
+fn compile_presets_resident() {
+    let knobs = KernelKnobs::default();
+    let q4 = ModelArchConfig::qwen4();
+    let b_q4 = compile_resident(&q4.build_spec(8, 0, &knobs).unwrap()).expect("qwen4");
+    assert_eq!(verify_residency(&b_q4.module).unwrap().reloads, 0);
+    for alias in [
+        "experts",
+        "mix",
+        "step",
+        "gdn_in",
+        "qsa_in",
+        "gdn_conv",
+        "gdn_state",
+        "gdn_solve",
+        "qsa_attend",
+        "block_out",
+        "head",
+        "draft_block",
+    ] {
+        assert!(b_q4.command(alias).is_some(), "missing {alias}");
+    }
+
+    let ds = ModelArchConfig::deepseek_v41(4);
+    let b_ds = compile_resident(&ds.build_spec(1, 0, &knobs).unwrap()).expect("ds41");
+    assert_eq!(b_ds.residency.reloads, 0);
+    assert_eq!(b_ds.commands.chip, Some(0));
+    assert_eq!(b_ds.commands.channels, 2);
+    for alias in [
+        "attn",
+        "attn_out",
+        "experts_lo",
+        "experts_hi",
+        "hyper_step",
+        "attn_in",
+        "idx_q",
+        "head",
+    ] {
+        assert!(b_ds.command(alias).is_some(), "missing {alias}");
+    }
+
+    let glm = ModelArchConfig::glm53(4);
+    let b_glm = compile_resident(&glm.build_spec(1, 0, &knobs).unwrap()).expect("glm53");
+    assert_eq!(b_glm.residency.reloads, 0);
+    assert_eq!(b_glm.commands.chip, Some(0));
+    assert_eq!(b_glm.commands.channels, 2);
+    for alias in [
+        "q_a_kv_a",
+        "q_b",
+        "o_proj",
+        "dense_mlp",
+        "moe_experts",
+        "head",
+        "all_reduce_hid",
+    ] {
+        assert!(b_glm.command(alias).is_some(), "missing {alias}");
+    }
+}
+
+#[test]
+fn sim_qwen4_ds41() {
+    let mut q4 = ModelArchConfig::qwen4();
+    q4.vocab_chunk = 512;
+    q4.drafter = None;
+    if let Some(ref mut fa) = q4.full_attn {
+        fa.context = 1024;
+        fa.turned = 32;
+    }
+    if let MoeSpec::Slots {
+        ref mut experts, ..
+    } = q4.moe
+    {
+        *experts = 1;
+    }
+    let knobs = KernelKnobs::default();
+    run_single_nvfp4(&q4, &knobs, 2, "head", 2048, 512);
+
+    let mut ds = ModelArchConfig::deepseek_v41(1);
+    ds.hidden = 1024;
+    ds.vocab_chunk = 1024;
+    if let Some(ref mut mla) = ds.selected_mla {
+        mla.heads = 4;
+        mla.q_rank_raw = 512;
+        mla.q_rank_pad = 512;
+        mla.o_rank = 256;
+        mla.idx_out = Some(512);
+        mla.engram_dims = None;
+        mla.markov_vocab = Some(512);
+    }
+    if let MoeSpec::Split {
+        ref mut slices_lo,
+        ref mut slices_hi,
+        ref mut joined,
+        ..
+    } = ds.moe
+    {
+        *slices_lo = 4;
+        *slices_hi = 4;
+        *joined = 2;
+    }
+    let ds_knobs = KernelKnobs {
+        n_cores: 4,
+        program_bytes: Some(1920 * 1024),
+        ..KernelKnobs::default()
+    };
+    run_single_nvfp4(&ds, &ds_knobs, 1, "head", 1024, 1024);
+}
+
+#[test]
+fn sim_glm53_c2c() {
+    const CHIPS: usize = 4;
+    const DIM: usize = 512;
+    let mut glm = ModelArchConfig::glm53(4);
+    glm.hidden = DIM as u32;
+    glm.vocab_chunk = DIM as u32;
+    if let Some(ref mut p) = glm.mla_proj {
+        (p.q_a_kv_a_out, p.q_latent, p.q_tp_out, p.o_tp_in) =
+            (DIM as u32, DIM as u32, DIM as u32, DIM as u32);
+    }
+    if let Some(ref mut d) = glm.dense_ffn {
+        d.inner = 2048;
+    }
+    if let MoeSpec::Slots {
+        ref mut experts,
+        ref mut gate_up_buffers,
+        ref mut down_buffers,
+        ..
+    } = glm.moe
+    {
+        *experts = 4;
+        *gate_up_buffers = Some(2);
+        *down_buffers = Some(2);
+    }
+    let knobs = KernelKnobs {
+        n_cores: 4,
+        buffers: 2,
+        c2c_channels: 2,
+        program_bytes: Some(1_351_680),
+        ..KernelKnobs::default()
+    };
+    let mut bundles = Vec::with_capacity(CHIPS);
+    for r in 0..CHIPS as u32 {
+        let spec = glm.build_spec(1, r, &knobs).expect("glm spec");
+        bundles.push(compile_resident(&spec).expect("compile glm"));
+    }
+    let modules: Vec<_> = bundles.iter().map(|b| b.module.clone()).collect();
+    let mut fabric = Fabric::new(&modules).expect("fabric");
+    let o_rows = bundles[0].command("o_proj").unwrap().rows as usize;
+    let ar_rows = bundles[0].command("all_reduce_hid").unwrap().rows as usize;
+    for (nm, sz) in [
+        ("x", DIM * 2),
+        ("w", DIM * (DIM / 2)),
+        ("s", DIM * (DIM / 16)),
+        ("f", DIM * 2),
+        ("out", DIM * 2),
+        ("tbl_o", 8 * o_rows),
+        ("tbl_ar", 8 * ar_rows),
+    ] {
+        fabric.chips().add_buffer(nm, sz);
+    }
+    for r in 0..CHIPS {
+        let mut x = [0.0f32; DIM];
+        x[..8].fill((r + 1) as f32);
+        *fabric.chips().buffer(r, "x").unwrap() = bf16_bytes(&x);
+        *fabric.chips().buffer(r, "w").unwrap() = vec![0x22u8; DIM * (DIM / 2)];
+        *fabric.chips().buffer(r, "s").unwrap() = vec![0x38u8; DIM * (DIM / 16)];
+        *fabric.chips().buffer(r, "f").unwrap() = bf16_bytes(&[0.5f32; DIM]);
+    }
+    let want = bf16_bytes(&[40.0f32; DIM]);
+    let mut states = [(0usize, false); CHIPS];
+    let mut rng = 1u64;
+    let mut pick = |lim: usize| -> usize {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((rng >> 33) as usize) % lim
+    };
+    let mut host = |chips: &mut Chips| -> Result<(), String> {
+        for r in 0..CHIPS {
+            let (step, waits) = &mut states[r];
+            if *step == 2 {
+                continue;
+            }
+            let cmds = &bundles[r].commands;
+            if *waits {
+                let done = chips.buffer(r, "done").unwrap();
+                let seq = (*step + 1) as u32;
+                if done
+                    .chunks_exact(4 * cmds.words as usize)
+                    .any(|row| u32::from_le_bytes(row[8..12].try_into().unwrap()) != seq)
+                {
+                    continue;
+                }
+                if *step == 0 {
+                    assert_eq!(chips.buffer(r, "out").unwrap(), &want);
+                }
+                (*waits, *step) = (false, *step + 1);
+                continue;
+            }
+            let addr = |c: &Chips, nm: &str, ch: u8| {
+                c.address(
+                    r,
+                    &ChipAddress {
+                        name: nm.into(),
+                        chip: ch,
+                    },
+                )
+                .unwrap()
+            };
+            let o_tbl: Vec<u8> = ["x", "w", "s", "f", "out"]
+                .iter()
+                .flat_map(|nm| addr(chips, nm, r as u8).to_le_bytes())
+                .collect();
+            chips.buffer(r, "tbl_o").unwrap()[..o_tbl.len()].copy_from_slice(&o_tbl);
+            let ar_cmd = bundles[r].command("all_reduce_hid").unwrap();
+            let mut ar_tbl = addr(chips, "out", r as u8).to_le_bytes().to_vec();
+            for rem in &ar_cmd.remote {
+                ar_tbl.extend_from_slice(&addr(chips, "out", rem.chip).to_le_bytes());
+            }
+            chips.buffer(r, "tbl_ar").unwrap()[..ar_tbl.len()].copy_from_slice(&ar_tbl);
+            let mut ws = vec![0u32; cmds.words as usize];
+            (ws[1], ws[2]) = (u32::from(*step < 1), (*step + 1) as u32);
+            if *step == 0 {
+                let o_cmd = bundles[r].command("o_proj").unwrap();
+                for (c, nm) in [(o_cmd, "tbl_o"), (ar_cmd, "tbl_ar")] {
+                    for &sw in &c.select {
+                        ws[sw as usize] = 1;
+                    }
+                    let a = addr(chips, nm, r as u8);
+                    (ws[c.table as usize], ws[c.table as usize + 1]) = (a as u32, (a >> 32) as u32);
+                }
+            }
+            ws[0] = 1;
+            *chips.buffer(r, "command").unwrap() =
+                ws.into_iter().flat_map(u32::to_le_bytes).collect();
+            *waits = true;
+        }
+        Ok(())
+    };
+    fabric.run_with_host(1, &mut pick, &mut host).expect("c2c");
+    host(fabric.chips()).unwrap();
+    assert!(states.iter().all(|(s, _)| *s == 2));
+}
+
+#[test]
+fn disk_cache_hits() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "tessera_ax8860_cache_{}_{}",
+        std::process::id(),
+        TMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let cache = DiskCache::new(&dir);
+    let mut arch = ModelArchConfig::glm53(1);
+    arch.hidden = 512;
+    arch.vocab_chunk = 512;
+    if let Some(ref mut p) = arch.mla_proj {
+        (p.q_a_kv_a_out, p.q_latent, p.q_tp_out, p.o_tp_in) = (512, 512, 512, 512);
+    }
+    if let Some(ref mut d) = arch.dense_ffn {
+        d.inner = 2048;
+    }
+    if let MoeSpec::Slots {
+        ref mut experts, ..
+    } = arch.moe
+    {
+        *experts = 4;
+    }
+    let knobs = KernelKnobs {
+        n_cores: 4,
+        batch_buckets: vec![1, 2],
+        ..KernelKnobs::default()
+    };
+    let (neu1, hit1) = cache.load_or_compile(&arch, 0, 1, &knobs).expect("miss");
+    let (neu2, hit2) = cache.load_or_compile(&arch, 0, 1, &knobs).expect("hit");
+    assert!(!hit1 && hit2 && neu1 == neu2 && neu1.len() > 4096);
+
+    let k1 = CacheKey::new(&arch, 0, 1, &knobs);
+    assert_eq!(k1.tinyc_version, TINYC_VERSION);
+    let mut knobs_c = knobs.clone();
+    knobs_c.compressed = true;
+    let k2 = CacheKey::new(&arch, 0, 1, &knobs_c);
+    assert_ne!(k1.file_stem(), k2.file_stem());
+
+    let buckets = cache.compile_buckets(&arch, 0, &knobs).expect("buckets");
+    assert_eq!(buckets.len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}

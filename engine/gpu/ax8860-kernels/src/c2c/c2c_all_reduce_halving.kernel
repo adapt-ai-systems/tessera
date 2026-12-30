@@ -1,0 +1,17 @@
+# Halving-doubling BF16 all-reduce over 1-hop pair-exchange links.
+kernel all_reduce_halving
+
+param n_cores = 1 in [1, 4]
+param rounds = 2 in 1..=8
+param rank = 0 in 0..=(1 << rounds) - 1
+param channels = 2 in 1..=2
+param lines = 1
+param width = 5120
+
+cores n_cores
+let chips = 1 << rounds
+input data bf16[channels * chips, lines, width]
+chip rank
+include "c2c_halving.kernel"
+
+all_reduce(data)

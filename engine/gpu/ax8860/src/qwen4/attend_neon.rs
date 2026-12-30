@@ -66,131 +66,70 @@ unsafe fn dot_4q_k<const HD: usize>(q: &[[u16; HD]; 4], k: &[u16]) -> [f32; 4] {
 }
 
 #[target_feature(enable = "fp16")]
+unsafe fn load_4u16x8(ptrs: [*const u16; 4], off: usize) -> [uint16x8_t; 4] {
+    unsafe {
+        [
+            vld1q_u16(ptrs[0].add(off)),
+            vld1q_u16(ptrs[1].add(off)),
+            vld1q_u16(ptrs[2].add(off)),
+            vld1q_u16(ptrs[3].add(off)),
+        ]
+    }
+}
+
+#[target_feature(enable = "fp16")]
+unsafe fn fmla_1x4(acc: &mut [uint16x8_t; 4], v: uint16x8_t, w: [uint16x8_t; 4]) {
+    unsafe {
+        core::arch::asm!(
+            "fmla {a0:v}.8h, {v:v}.8h, {w0:v}.8h",
+            "fmla {a1:v}.8h, {v:v}.8h, {w1:v}.8h",
+            "fmla {a2:v}.8h, {v:v}.8h, {w2:v}.8h",
+            "fmla {a3:v}.8h, {v:v}.8h, {w3:v}.8h",
+            a0 = inout(vreg) acc[0], a1 = inout(vreg) acc[1],
+            a2 = inout(vreg) acc[2], a3 = inout(vreg) acc[3],
+            v = in(vreg) v,
+            w0 = in(vreg) w[0], w1 = in(vreg) w[1], w2 = in(vreg) w[2], w3 = in(vreg) w[3],
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+#[target_feature(enable = "fp16")]
 unsafe fn dot_4q_4k<const HD: usize>(q: &[[u16; HD]; 4], ks: [*const u16; 4]) -> [[f32; 4]; 4] {
     unsafe {
-        let (pq0, pq1, pq2, pq3) = (q[0].as_ptr(), q[1].as_ptr(), q[2].as_ptr(), q[3].as_ptr());
-        let (mut c00, mut c01, mut c02, mut c03) = (
-            vdupq_n_u16(0),
-            vdupq_n_u16(0),
-            vdupq_n_u16(0),
-            vdupq_n_u16(0),
-        );
-        let (mut c10, mut c11, mut c12, mut c13) = (
-            vdupq_n_u16(0),
-            vdupq_n_u16(0),
-            vdupq_n_u16(0),
-            vdupq_n_u16(0),
-        );
-        let (mut c20, mut c21, mut c22, mut c23) = (
-            vdupq_n_u16(0),
-            vdupq_n_u16(0),
-            vdupq_n_u16(0),
-            vdupq_n_u16(0),
-        );
-        let (mut c30, mut c31, mut c32, mut c33) = (
-            vdupq_n_u16(0),
-            vdupq_n_u16(0),
-            vdupq_n_u16(0),
-            vdupq_n_u16(0),
-        );
+        let qptrs = [q[0].as_ptr(), q[1].as_ptr(), q[2].as_ptr(), q[3].as_ptr()];
+        let mut c = [[vdupq_n_u16(0); 4]; 4];
         let mut d = 0usize;
         while d < HD {
-            let (vq0, vq1, vq2, vq3) = (
-                vld1q_u16(pq0.add(d)),
-                vld1q_u16(pq1.add(d)),
-                vld1q_u16(pq2.add(d)),
-                vld1q_u16(pq3.add(d)),
-            );
-            let (vk0, vk1, vk2, vk3) = (
-                vld1q_u16(ks[0].add(d)),
-                vld1q_u16(ks[1].add(d)),
-                vld1q_u16(ks[2].add(d)),
-                vld1q_u16(ks[3].add(d)),
-            );
-            core::arch::asm!(
-                "fmla {c00:v}.8h, {vk0:v}.8h, {vq0:v}.8h", "fmla {c01:v}.8h, {vk0:v}.8h, {vq1:v}.8h",
-                "fmla {c02:v}.8h, {vk0:v}.8h, {vq2:v}.8h", "fmla {c03:v}.8h, {vk0:v}.8h, {vq3:v}.8h",
-                "fmla {c10:v}.8h, {vk1:v}.8h, {vq0:v}.8h", "fmla {c11:v}.8h, {vk1:v}.8h, {vq1:v}.8h",
-                "fmla {c12:v}.8h, {vk1:v}.8h, {vq2:v}.8h", "fmla {c13:v}.8h, {vk1:v}.8h, {vq3:v}.8h",
-                "fmla {c20:v}.8h, {vk2:v}.8h, {vq0:v}.8h", "fmla {c21:v}.8h, {vk2:v}.8h, {vq1:v}.8h",
-                "fmla {c22:v}.8h, {vk2:v}.8h, {vq2:v}.8h", "fmla {c23:v}.8h, {vk2:v}.8h, {vq3:v}.8h",
-                "fmla {c30:v}.8h, {vk3:v}.8h, {vq0:v}.8h", "fmla {c31:v}.8h, {vk3:v}.8h, {vq1:v}.8h",
-                "fmla {c32:v}.8h, {vk3:v}.8h, {vq2:v}.8h", "fmla {c33:v}.8h, {vk3:v}.8h, {vq3:v}.8h",
-                c00 = inout(vreg) c00, c01 = inout(vreg) c01, c02 = inout(vreg) c02, c03 = inout(vreg) c03,
-                c10 = inout(vreg) c10, c11 = inout(vreg) c11, c12 = inout(vreg) c12, c13 = inout(vreg) c13,
-                c20 = inout(vreg) c20, c21 = inout(vreg) c21, c22 = inout(vreg) c22, c23 = inout(vreg) c23,
-                c30 = inout(vreg) c30, c31 = inout(vreg) c31, c32 = inout(vreg) c32, c33 = inout(vreg) c33,
-                vq0 = in(vreg) vq0, vq1 = in(vreg) vq1, vq2 = in(vreg) vq2, vq3 = in(vreg) vq3,
-                vk0 = in(vreg) vk0, vk1 = in(vreg) vk1, vk2 = in(vreg) vk2, vk3 = in(vreg) vk3,
-                options(pure, nomem, nostack, preserves_flags),
-            );
+            let vq = load_4u16x8(qptrs, d);
+            let vk = load_4u16x8(ks, d);
+            for k in 0..4 {
+                fmla_1x4(&mut c[k], vk[k], vq);
+            }
             d += 8;
         }
-        [
-            [
-                hsum_f16x8(c00),
-                hsum_f16x8(c01),
-                hsum_f16x8(c02),
-                hsum_f16x8(c03),
-            ],
-            [
-                hsum_f16x8(c10),
-                hsum_f16x8(c11),
-                hsum_f16x8(c12),
-                hsum_f16x8(c13),
-            ],
-            [
-                hsum_f16x8(c20),
-                hsum_f16x8(c21),
-                hsum_f16x8(c22),
-                hsum_f16x8(c23),
-            ],
-            [
-                hsum_f16x8(c30),
-                hsum_f16x8(c31),
-                hsum_f16x8(c32),
-                hsum_f16x8(c33),
-            ],
-        ]
+        std::array::from_fn(|k| std::array::from_fn(|j| hsum_f16x8(c[k][j])))
     }
 }
 
 #[target_feature(enable = "fp16")]
 unsafe fn axpy_4out_v<const HD: usize>(out: &mut [[u16; HD]; 4], v: &[u16], w: [u16; 4]) {
     unsafe {
-        let (pv, po0, po1, po2, po3) = (
-            v.as_ptr(),
+        let optrs = [
             out[0].as_mut_ptr(),
             out[1].as_mut_ptr(),
             out[2].as_mut_ptr(),
             out[3].as_mut_ptr(),
-        );
-        let (w0, w1, w2, w3) = (
-            vdupq_n_u16(w[0]),
-            vdupq_n_u16(w[1]),
-            vdupq_n_u16(w[2]),
-            vdupq_n_u16(w[3]),
-        );
+        ];
+        let vw = std::array::from_fn(|i| vdupq_n_u16(w[i]));
+        let pv = v.as_ptr();
         let mut d = 0usize;
         while d < HD {
-            let vt = vld1q_u16(pv.add(d));
-            let (mut o0, mut o1, mut o2, mut o3) = (
-                vld1q_u16(po0.add(d)),
-                vld1q_u16(po1.add(d)),
-                vld1q_u16(po2.add(d)),
-                vld1q_u16(po3.add(d)),
-            );
-            core::arch::asm!(
-                "fmla {o0:v}.8h, {vt:v}.8h, {w0:v}.8h", "fmla {o1:v}.8h, {vt:v}.8h, {w1:v}.8h",
-                "fmla {o2:v}.8h, {vt:v}.8h, {w2:v}.8h", "fmla {o3:v}.8h, {vt:v}.8h, {w3:v}.8h",
-                o0 = inout(vreg) o0, o1 = inout(vreg) o1, o2 = inout(vreg) o2, o3 = inout(vreg) o3,
-                vt = in(vreg) vt, w0 = in(vreg) w0, w1 = in(vreg) w1, w2 = in(vreg) w2, w3 = in(vreg) w3,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-            vst1q_u16(po0.add(d), o0);
-            vst1q_u16(po1.add(d), o1);
-            vst1q_u16(po2.add(d), o2);
-            vst1q_u16(po3.add(d), o3);
+            let mut vo = load_4u16x8(optrs.map(|p| p as *const u16), d);
+            fmla_1x4(&mut vo, vld1q_u16(pv.add(d)), vw);
+            for j in 0..4 {
+                vst1q_u16(optrs[j].add(d), vo[j]);
+            }
             d += 8;
         }
     }
@@ -203,71 +142,24 @@ unsafe fn axpy_4out_4v<const HD: usize>(
     ws: [[u16; 4]; 4],
 ) {
     unsafe {
-        let (po0, po1, po2, po3) = (
+        let optrs = [
             out[0].as_mut_ptr(),
             out[1].as_mut_ptr(),
             out[2].as_mut_ptr(),
             out[3].as_mut_ptr(),
-        );
-        let (w00, w01, w02, w03) = (
-            vdupq_n_u16(ws[0][0]),
-            vdupq_n_u16(ws[0][1]),
-            vdupq_n_u16(ws[0][2]),
-            vdupq_n_u16(ws[0][3]),
-        );
-        let (w10, w11, w12, w13) = (
-            vdupq_n_u16(ws[1][0]),
-            vdupq_n_u16(ws[1][1]),
-            vdupq_n_u16(ws[1][2]),
-            vdupq_n_u16(ws[1][3]),
-        );
-        let (w20, w21, w22, w23) = (
-            vdupq_n_u16(ws[2][0]),
-            vdupq_n_u16(ws[2][1]),
-            vdupq_n_u16(ws[2][2]),
-            vdupq_n_u16(ws[2][3]),
-        );
-        let (w30, w31, w32, w33) = (
-            vdupq_n_u16(ws[3][0]),
-            vdupq_n_u16(ws[3][1]),
-            vdupq_n_u16(ws[3][2]),
-            vdupq_n_u16(ws[3][3]),
-        );
+        ];
+        let vw: [[uint16x8_t; 4]; 4] =
+            std::array::from_fn(|k| std::array::from_fn(|j| vdupq_n_u16(ws[k][j])));
         let mut d = 0usize;
         while d < HD {
-            let (mut o0, mut o1, mut o2, mut o3) = (
-                vld1q_u16(po0.add(d)),
-                vld1q_u16(po1.add(d)),
-                vld1q_u16(po2.add(d)),
-                vld1q_u16(po3.add(d)),
-            );
-            let (vt0, vt1, vt2, vt3) = (
-                vld1q_u16(vs[0].add(d)),
-                vld1q_u16(vs[1].add(d)),
-                vld1q_u16(vs[2].add(d)),
-                vld1q_u16(vs[3].add(d)),
-            );
-            core::arch::asm!(
-                "fmla {o0:v}.8h, {vt0:v}.8h, {w00:v}.8h", "fmla {o1:v}.8h, {vt0:v}.8h, {w01:v}.8h",
-                "fmla {o2:v}.8h, {vt0:v}.8h, {w02:v}.8h", "fmla {o3:v}.8h, {vt0:v}.8h, {w03:v}.8h",
-                "fmla {o0:v}.8h, {vt1:v}.8h, {w10:v}.8h", "fmla {o1:v}.8h, {vt1:v}.8h, {w11:v}.8h",
-                "fmla {o2:v}.8h, {vt1:v}.8h, {w12:v}.8h", "fmla {o3:v}.8h, {vt1:v}.8h, {w13:v}.8h",
-                "fmla {o0:v}.8h, {vt2:v}.8h, {w20:v}.8h", "fmla {o1:v}.8h, {vt2:v}.8h, {w21:v}.8h",
-                "fmla {o2:v}.8h, {vt2:v}.8h, {w22:v}.8h", "fmla {o3:v}.8h, {vt2:v}.8h, {w23:v}.8h",
-                "fmla {o0:v}.8h, {vt3:v}.8h, {w30:v}.8h", "fmla {o1:v}.8h, {vt3:v}.8h, {w31:v}.8h",
-                "fmla {o2:v}.8h, {vt3:v}.8h, {w32:v}.8h", "fmla {o3:v}.8h, {vt3:v}.8h, {w33:v}.8h",
-                o0 = inout(vreg) o0, o1 = inout(vreg) o1, o2 = inout(vreg) o2, o3 = inout(vreg) o3,
-                vt0 = in(vreg) vt0, vt1 = in(vreg) vt1, vt2 = in(vreg) vt2, vt3 = in(vreg) vt3,
-                w00 = in(vreg) w00, w01 = in(vreg) w01, w02 = in(vreg) w02, w03 = in(vreg) w03,
-                w10 = in(vreg) w10, w11 = in(vreg) w11, w12 = in(vreg) w12, w13 = in(vreg) w13,
-                w20 = in(vreg) w20, w21 = in(vreg) w21, w22 = in(vreg) w22, w23 = in(vreg) w23,
-                w30 = in(vreg) w30, w31 = in(vreg) w31, w32 = in(vreg) w32, w33 = in(vreg) w33,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-            vst1q_u16(po0.add(d), o0);
-            vst1q_u16(po1.add(d), o1);
-            vst1q_u16(po2.add(d), o2);
-            vst1q_u16(po3.add(d), o3);
+            let mut vo = load_4u16x8(optrs.map(|p| p as *const u16), d);
+            let vt = load_4u16x8(vs, d);
+            for k in 0..4 {
+                fmla_1x4(&mut vo, vt[k], vw[k]);
+            }
+            for j in 0..4 {
+                vst1q_u16(optrs[j].add(d), vo[j]);
+            }
             d += 8;
         }
     }

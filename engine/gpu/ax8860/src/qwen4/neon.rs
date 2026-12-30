@@ -3,7 +3,7 @@
 #![cfg(target_arch = "aarch64")]
 
 use super::gguf::{bf16_to_f32, f32_to_bf16};
-use super::math::{fast_exp, silu};
+use super::math::{fast_exp, min_slot, silu};
 use core::arch::aarch64::*;
 
 #[inline(always)]
@@ -299,10 +299,17 @@ pub(crate) unsafe fn bf16_to_f16_slice(src: &[u16], dst: &mut [u16]) {
     }
 }
 
-#[inline]
-pub(crate) unsafe fn norm_to_bf16(x: &[f32], w: &[f32], inv_rms: f32, out: &mut [u16]) {
+#[inline(always)]
+unsafe fn norm_bf16_core(
+    x: &[f32],
+    w: &[f32],
+    inv_rms: f32,
+    mut out_f: Option<&mut [f32]>,
+    out_b: &mut [u16],
+) {
     unsafe {
-        let (n, px, pw, pb) = (x.len(), x.as_ptr(), w.as_ptr(), out.as_mut_ptr());
+        let (n, px, pw, pb) = (x.len(), x.as_ptr(), w.as_ptr(), out_b.as_mut_ptr());
+        let pf = out_f.as_mut().map(|s| s.as_mut_ptr());
         let (vi, vr, v1) = (vdupq_n_f32(inv_rms), vdupq_n_u32(0x7fff), vdupq_n_u32(1));
         let mut i = 0usize;
         while i + 8 <= n {
@@ -311,6 +318,10 @@ pub(crate) unsafe fn norm_to_bf16(x: &[f32], w: &[f32], inv_rms: f32, out: &mut 
                 vmulq_f32(vld1q_f32(px.add(i + 4)), vi),
                 vld1q_f32(pw.add(i + 4)),
             );
+            if let Some(p) = pf {
+                vst1q_f32(p.add(i), y0);
+                vst1q_f32(p.add(i + 4), y1);
+            }
             vst1q_u16(
                 pb.add(i),
                 vcombine_u16(f32x4_to_bf16(y0, vr, v1), f32x4_to_bf16(y1, vr, v1)),
@@ -318,10 +329,19 @@ pub(crate) unsafe fn norm_to_bf16(x: &[f32], w: &[f32], inv_rms: f32, out: &mut 
             i += 8;
         }
         while i < n {
-            *pb.add(i) = f32_to_bf16(*px.add(i) * inv_rms * *pw.add(i));
+            let v = *px.add(i) * inv_rms * *pw.add(i);
+            if let Some(p) = pf {
+                *p.add(i) = v;
+            }
+            *pb.add(i) = f32_to_bf16(v);
             i += 1;
         }
     }
+}
+
+#[inline]
+pub(crate) unsafe fn norm_to_bf16(x: &[f32], w: &[f32], inv_rms: f32, out: &mut [u16]) {
+    unsafe { norm_bf16_core(x, w, inv_rms, None, out) };
 }
 
 #[inline]
@@ -332,37 +352,7 @@ pub(crate) unsafe fn norm_f32_bf16(
     out_f: &mut [f32],
     out_b: &mut [u16],
 ) {
-    unsafe {
-        let (n, px, pw, pf, pb) = (
-            x.len(),
-            x.as_ptr(),
-            w.as_ptr(),
-            out_f.as_mut_ptr(),
-            out_b.as_mut_ptr(),
-        );
-        let (vi, vr, v1) = (vdupq_n_f32(inv_rms), vdupq_n_u32(0x7fff), vdupq_n_u32(1));
-        let mut i = 0usize;
-        while i + 8 <= n {
-            let y0 = vmulq_f32(vmulq_f32(vld1q_f32(px.add(i)), vi), vld1q_f32(pw.add(i)));
-            let y1 = vmulq_f32(
-                vmulq_f32(vld1q_f32(px.add(i + 4)), vi),
-                vld1q_f32(pw.add(i + 4)),
-            );
-            vst1q_f32(pf.add(i), y0);
-            vst1q_f32(pf.add(i + 4), y1);
-            vst1q_u16(
-                pb.add(i),
-                vcombine_u16(f32x4_to_bf16(y0, vr, v1), f32x4_to_bf16(y1, vr, v1)),
-            );
-            i += 8;
-        }
-        while i < n {
-            let v = *px.add(i) * inv_rms * *pw.add(i);
-            *pf.add(i) = v;
-            *pb.add(i) = f32_to_bf16(v);
-            i += 1;
-        }
-    }
+    unsafe { norm_bf16_core(x, w, inv_rms, Some(out_f), out_b) };
 }
 
 #[inline]
@@ -572,17 +562,6 @@ pub(crate) unsafe fn qsa_gate_bf16(out_f16: &[u16], g_bf16: &[u16], dst: &mut [u
             i += 8;
         }
     }
-}
-
-#[inline(always)]
-fn min_slot(slot_top: &[(u32, f32); 16]) -> (f32, usize) {
-    let (mut mv, mut mp) = (slot_top[0].1, 0usize);
-    for (j, &(_, v)) in slot_top.iter().enumerate().skip(1) {
-        if v < mv {
-            (mv, mp) = (v, j);
-        }
-    }
-    (mv, mp)
 }
 
 #[inline]

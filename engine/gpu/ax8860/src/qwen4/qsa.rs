@@ -397,6 +397,12 @@ impl TargetModel {
         );
         let kf = [&fst.k_f16[0][..], &fst.k_f16[1][..]];
         let vf = [&fst.v_f16[0][..], &fst.v_f16[1][..]];
+        let write_gated = |r: usize, head: usize, raw: &[u16], oh: &[u16]| {
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut((out_a as *mut u16).add(r * nh * hd + head * hd), hd)
+            };
+            qsa_gate_bf16(oh, &raw[head * 2 * hd + hd..head * 2 * hd + 2 * hd], dst);
+        };
         if pos_start + n_rows <= 2048 && picked_rows[0].is_none() {
             let (k_h, n_hg, n_rb) = (
                 if n_rows <= 8 { 2 } else { 4 },
@@ -439,18 +445,7 @@ impl TargetModel {
                         let r = r0 + dr;
                         let raw = &raw_all[r * QSA_OUT_ROWS..(r + 1) * QSA_OUT_ROWS];
                         for (h, oh) in ot.iter().enumerate().take(k_h) {
-                            let head = hb + h;
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (out_a as *mut u16).add(r * nh * hd + head * hd),
-                                    hd,
-                                )
-                            };
-                            qsa_gate_bf16(
-                                &oh[dr][..hd],
-                                &raw[head * 2 * hd + hd..head * 2 * hd + 2 * hd],
-                                dst,
-                            );
+                            write_gated(r, hb + h, raw, &oh[dr][..hd]);
                         }
                         unsafe {
                             flush_range(
@@ -494,18 +489,7 @@ impl TargetModel {
                             &mut o4,
                         );
                         for (g, og) in o4.iter().enumerate() {
-                            let head = hs + g;
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (out_a as *mut u16).add(r * nh * hd + head * hd),
-                                    hd,
-                                )
-                            };
-                            qsa_gate_bf16(
-                                &og[..hd],
-                                &raw[head * 2 * hd + hd..head * 2 * hd + 2 * hd],
-                                dst,
-                            );
+                            write_gated(r, hs + g, raw, &og[..hd]);
                         }
                     }
                     unsafe {

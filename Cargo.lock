@@ -2928,6 +2928,7 @@ dependencies = [
  "tessera-interp",
  "tessera-linear",
  "tessera-lower",
+ "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -4480,7 +4481,6 @@ dependencies = [
  "tessera-frontend-registry",
  "tessera-frontend-settings",
  "tessera-testkit",
- "tessera-tokenize",
 ]
 
 [[package]]

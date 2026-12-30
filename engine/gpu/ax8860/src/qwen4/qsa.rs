@@ -67,6 +67,55 @@ fn update_indexer(
 
 impl TargetModel {
     #[allow(clippy::too_many_arguments)]
+    fn write_kv_cache(
+        &self,
+        raw_all: &[u16],
+        n_rows: usize,
+        nkv: usize,
+        pos_start: usize,
+        q_len: usize,
+        kv_len: usize,
+        hd: usize,
+        half_rot: usize,
+        eps: f32,
+        k_norm: &[f32],
+        kp: [usize; 2],
+        vp: [usize; 2],
+        as_f16: bool,
+    ) {
+        self.pool.parallel_n(n_rows * nkv, |tid, nt| {
+            let mut task = tid;
+            while task < n_rows * nkv {
+                let (r, kh) = (task >> 1, task & 1);
+                let pos = pos_start + r;
+                let raw = &raw_all[r * QSA_OUT_ROWS..(r + 1) * QSA_OUT_ROWS];
+                let kd = unsafe {
+                    std::slice::from_raw_parts_mut((kp[kh] as *mut u16).add(pos * hd), hd)
+                };
+                let vd = unsafe {
+                    std::slice::from_raw_parts_mut((vp[kh] as *mut u16).add(pos * hd), hd)
+                };
+                let k_src = &raw[q_len + kh * hd..q_len + (kh + 1) * hd];
+                let v_src = &raw[q_len + kv_len + kh * hd..q_len + kv_len + (kh + 1) * hd];
+                let rc = &self.rope_cos[pos * half_rot..(pos + 1) * half_rot];
+                let rs = &self.rope_sin[pos * half_rot..(pos + 1) * half_rot];
+                if as_f16 {
+                    rms_rope_f16(k_src, k_norm, rc, rs, eps, kd);
+                    bf16_to_f16_slice(v_src, vd);
+                } else {
+                    rms_rope_bf16(k_src, k_norm, rc, rs, eps, kd);
+                    vd.copy_from_slice(v_src);
+                    unsafe {
+                        flush_range(kd.as_ptr().cast::<u8>(), hd * 2);
+                        flush_range(vd.as_ptr().cast::<u8>(), hd * 2);
+                    }
+                }
+                task += nt;
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_qsa_layer(
         &mut self,
         state: &mut Qwen4State,
@@ -152,35 +201,22 @@ impl TargetModel {
                 self.step_layers[i].qsa_k.as_ref().unwrap().vir as usize,
                 self.step_layers[i].qsa_v.as_ref().unwrap().vir as usize,
             );
-            self.pool.parallel_n(n_rows * nkv, |tid, nt| {
-                let mut task = tid;
-                while task < n_rows * nkv {
-                    let (r, kh) = (task >> 1, task & 1);
-                    let pos = pos_start + r;
-                    let raw = &raw_all[r * QSA_OUT_ROWS..(r + 1) * QSA_OUT_ROWS];
-                    let off = (kh * QSA_CONTEXT + pos) * hd;
-                    let kd =
-                        unsafe { std::slice::from_raw_parts_mut((ka as *mut u16).add(off), hd) };
-                    let vd =
-                        unsafe { std::slice::from_raw_parts_mut((va as *mut u16).add(off), hd) };
-                    rms_rope_bf16(
-                        &raw[q_len + kh * hd..q_len + (kh + 1) * hd],
-                        &fa.k_norm,
-                        &self.rope_cos[pos * half_rot..(pos + 1) * half_rot],
-                        &self.rope_sin[pos * half_rot..(pos + 1) * half_rot],
-                        eps,
-                        kd,
-                    );
-                    vd.copy_from_slice(
-                        &raw[q_len + kv_len + kh * hd..q_len + kv_len + (kh + 1) * hd],
-                    );
-                    unsafe {
-                        flush_range(kd.as_ptr().cast::<u8>(), hd * 2);
-                        flush_range(vd.as_ptr().cast::<u8>(), hd * 2);
-                    }
-                    task += nt;
-                }
-            });
+            let stride_b = QSA_CONTEXT * hd * 2;
+            self.write_kv_cache(
+                raw_all,
+                n_rows,
+                nkv,
+                pos_start,
+                q_len,
+                kv_len,
+                hd,
+                half_rot,
+                eps,
+                &fa.k_norm,
+                [ka, ka + stride_b],
+                [va, va + stride_b],
+                false,
+            );
             perf.qsa_cpu_us += t_cpu.elapsed().as_secs_f64() * 1e6;
 
             let t_out = Instant::now();
@@ -302,33 +338,10 @@ impl TargetModel {
                 fst.v_f16[1].as_mut_ptr() as usize,
             ],
         );
-        self.pool.parallel_n(n_rows * nkv, |tid, nt| {
-            let mut task = tid;
-            while task < n_rows * nkv {
-                let (r, kh) = (task >> 1, task & 1);
-                let pos = pos_start + r;
-                let raw = &raw_all[r * QSA_OUT_ROWS..(r + 1) * QSA_OUT_ROWS];
-                let kd = unsafe {
-                    std::slice::from_raw_parts_mut((kp[kh] as *mut u16).add(pos * hd), hd)
-                };
-                let vd = unsafe {
-                    std::slice::from_raw_parts_mut((vp[kh] as *mut u16).add(pos * hd), hd)
-                };
-                rms_rope_f16(
-                    &raw[q_len + kh * hd..q_len + (kh + 1) * hd],
-                    &fa.k_norm,
-                    &self.rope_cos[pos * half_rot..(pos + 1) * half_rot],
-                    &self.rope_sin[pos * half_rot..(pos + 1) * half_rot],
-                    eps,
-                    kd,
-                );
-                bf16_to_f16_slice(
-                    &raw[q_len + kv_len + kh * hd..q_len + kv_len + (kh + 1) * hd],
-                    vd,
-                );
-                task += nt;
-            }
-        });
+        self.write_kv_cache(
+            raw_all, n_rows, nkv, pos_start, q_len, kv_len, hd, half_rot, eps, &fa.k_norm, kp, vp,
+            true,
+        );
         update_indexer(
             fst,
             raw_all,

@@ -99,15 +99,23 @@ fn dot_scalar<A: Copy, B: Copy>(
     s
 }
 
-#[inline]
-pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    #[cfg(target_arch = "aarch64")]
-    {
-        unsafe { neon::dot_f32(a, b) }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    dot_scalar(a, b, |x| x, |y| y)
+macro_rules! dot_fn {
+    ($name:ident, $a:ty, $b:ty, $fa:expr, $fb:expr) => {
+        #[inline]
+        pub(crate) fn $name(a: &[$a], b: &[$b]) -> f32 {
+            #[cfg(target_arch = "aarch64")]
+            {
+                unsafe { neon::$name(a, b) }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            dot_scalar(a, b, $fa, $fb)
+        }
+    };
 }
+
+dot_fn!(dot_f32, f32, f32, |x| x, |y| y);
+dot_fn!(dot_bf16_f32, u16, f32, bf16_to_f32, |v| v);
+dot_fn!(dot_bf16, u16, u16, bf16_to_f32, bf16_to_f32);
 
 #[inline]
 pub(crate) fn axpy_bf16(dst: &mut [f32], src: &[u16], alpha: f32) {
@@ -136,26 +144,6 @@ pub(crate) fn axpy_sumsq(dst: &mut [f32], src: &[u16], alpha: f32) -> f32 {
         }
         ss
     }
-}
-
-#[inline]
-pub(crate) fn dot_bf16_f32(w: &[u16], x: &[f32]) -> f32 {
-    #[cfg(target_arch = "aarch64")]
-    {
-        unsafe { neon::dot_bf16_f32(w, x) }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    dot_scalar(w, x, bf16_to_f32, |v| v)
-}
-
-#[inline]
-pub(crate) fn dot_bf16(a: &[u16], b: &[u16]) -> f32 {
-    #[cfg(target_arch = "aarch64")]
-    {
-        unsafe { neon::dot_bf16(a, b) }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    dot_scalar(a, b, bf16_to_f32, bf16_to_f32)
 }
 
 #[inline]

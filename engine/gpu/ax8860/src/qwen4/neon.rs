@@ -410,73 +410,17 @@ unsafe fn bf16_inv_rms(ps: *const u16, n: usize, eps: f32) -> f32 {
     }
 }
 
-#[inline]
-pub(crate) unsafe fn rms_rope_bf16(
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn rms_rope_core(
     src: &[u16],
     norm_w: &[f32],
     cos_t: &[f32],
     sin_t: &[f32],
     eps: f32,
     out: &mut [u16],
-) {
-    unsafe {
-        let (n, half) = (src.len(), cos_t.len());
-        let (ps, pw, po) = (src.as_ptr(), norm_w.as_ptr(), out.as_mut_ptr());
-        let (vi, vr, v1) = (
-            vdupq_n_f32(bf16_inv_rms(ps, n, eps)),
-            vdupq_n_u32(0x7fff),
-            vdupq_n_u32(1),
-        );
-        let (pc, pn, mut j) = (cos_t.as_ptr(), sin_t.as_ptr(), 0usize);
-        while j + 4 <= half {
-            let fa = vmulq_f32(
-                vmulq_f32(
-                    vreinterpretq_f32_u32(vshll_n_u16::<16>(vld1_u16(ps.add(j)))),
-                    vi,
-                ),
-                vld1q_f32(pw.add(j)),
-            );
-            let fb = vmulq_f32(
-                vmulq_f32(
-                    vreinterpretq_f32_u32(vshll_n_u16::<16>(vld1_u16(ps.add(j + half)))),
-                    vi,
-                ),
-                vld1q_f32(pw.add(j + half)),
-            );
-            let (vc, vs) = (vld1q_f32(pc.add(j)), vld1q_f32(pn.add(j)));
-            vst1_u16(
-                po.add(j),
-                f32x4_to_bf16(vfmsq_f32(vmulq_f32(fa, vc), fb, vs), vr, v1),
-            );
-            vst1_u16(
-                po.add(j + half),
-                f32x4_to_bf16(vfmaq_f32(vmulq_f32(fa, vs), fb, vc), vr, v1),
-            );
-            j += 4;
-        }
-        let mut k = 2 * half;
-        while k + 8 <= n {
-            let (l, h) = bf16x8_to_f32(vld1q_u16(ps.add(k)));
-            let f0 = vmulq_f32(vmulq_f32(l, vi), vld1q_f32(pw.add(k)));
-            let f1 = vmulq_f32(vmulq_f32(h, vi), vld1q_f32(pw.add(k + 4)));
-            vst1q_u16(
-                po.add(k),
-                vcombine_u16(f32x4_to_bf16(f0, vr, v1), f32x4_to_bf16(f1, vr, v1)),
-            );
-            k += 8;
-        }
-    }
-}
-
-#[inline]
-#[target_feature(enable = "fp16")]
-pub(crate) unsafe fn rms_rope_f16(
-    src: &[u16],
-    norm_w: &[f32],
-    cos_t: &[f32],
-    sin_t: &[f32],
-    eps: f32,
-    out: &mut [u16],
+    mut store4: impl FnMut(*mut u16, float32x4_t, *mut u16, float32x4_t),
+    mut store8: impl FnMut(*mut u16, float32x4_t, float32x4_t),
 ) {
     unsafe {
         let (n, half) = (src.len(), cos_t.len());
@@ -499,19 +443,9 @@ pub(crate) unsafe fn rms_rope_f16(
                 vld1q_f32(pw.add(j + half)),
             );
             let (vc, vs) = (vld1q_f32(pc.add(j)), vld1q_f32(pn.add(j)));
-            let (ra, rb) = (
-                vfmsq_f32(vmulq_f32(fa, vc), fb, vs),
-                vfmaq_f32(vmulq_f32(fa, vs), fb, vc),
-            );
-            let (ha, hb): (uint16x4_t, uint16x4_t);
-            core::arch::asm!(
-                "fcvtn {ha:v}.4h, {ra:v}.4s",
-                "fcvtn {hb:v}.4h, {rb:v}.4s",
-                ra = in(vreg) ra, rb = in(vreg) rb, ha = out(vreg) ha, hb = out(vreg) hb,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-            vst1_u16(po.add(j), ha);
-            vst1_u16(po.add(j + half), hb);
+            let ra = vfmsq_f32(vmulq_f32(fa, vc), fb, vs);
+            let rb = vfmaq_f32(vmulq_f32(fa, vs), fb, vc);
+            store4(po.add(j), ra, po.add(j + half), rb);
             j += 4;
         }
         let mut k = 2 * half;
@@ -519,16 +453,84 @@ pub(crate) unsafe fn rms_rope_f16(
             let (l, h) = bf16x8_to_f32(vld1q_u16(ps.add(k)));
             let f0 = vmulq_f32(vmulq_f32(l, vi), vld1q_f32(pw.add(k)));
             let f1 = vmulq_f32(vmulq_f32(h, vi), vld1q_f32(pw.add(k + 4)));
-            let hv: uint16x8_t;
-            core::arch::asm!(
-                "fcvtn {h:v}.4h, {a:v}.4s",
-                "fcvtn2 {h:v}.8h, {b:v}.4s",
-                a = in(vreg) f0, b = in(vreg) f1, h = out(vreg) hv,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-            vst1q_u16(po.add(k), hv);
+            store8(po.add(k), f0, f1);
             k += 8;
         }
+    }
+}
+
+#[inline]
+pub(crate) unsafe fn rms_rope_bf16(
+    src: &[u16],
+    norm_w: &[f32],
+    cos_t: &[f32],
+    sin_t: &[f32],
+    eps: f32,
+    out: &mut [u16],
+) {
+    unsafe {
+        let (vr, v1) = (vdupq_n_u32(0x7fff), vdupq_n_u32(1));
+        rms_rope_core(
+            src,
+            norm_w,
+            cos_t,
+            sin_t,
+            eps,
+            out,
+            |pa, ra, pb, rb| {
+                vst1_u16(pa, f32x4_to_bf16(ra, vr, v1));
+                vst1_u16(pb, f32x4_to_bf16(rb, vr, v1));
+            },
+            |pk, f0, f1| {
+                vst1q_u16(
+                    pk,
+                    vcombine_u16(f32x4_to_bf16(f0, vr, v1), f32x4_to_bf16(f1, vr, v1)),
+                );
+            },
+        );
+    }
+}
+
+#[inline]
+#[target_feature(enable = "fp16")]
+pub(crate) unsafe fn rms_rope_f16(
+    src: &[u16],
+    norm_w: &[f32],
+    cos_t: &[f32],
+    sin_t: &[f32],
+    eps: f32,
+    out: &mut [u16],
+) {
+    unsafe {
+        rms_rope_core(
+            src,
+            norm_w,
+            cos_t,
+            sin_t,
+            eps,
+            out,
+            |pa, ra, pb, rb| {
+                let (ha, hb): (uint16x4_t, uint16x4_t);
+                core::arch::asm!(
+                    "fcvtn {ha:v}.4h, {ra:v}.4s",
+                    "fcvtn {hb:v}.4h, {rb:v}.4s",
+                    ra = in(vreg) ra, rb = in(vreg) rb, ha = out(vreg) ha, hb = out(vreg) hb,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+                vst1_u16(pa, ha);
+                vst1_u16(pb, hb);
+            },
+            |pk, f0, f1| {
+                let hv: uint16x8_t;
+                core::arch::asm!(
+                    "fcvtn {h:v}.4h, {a:v}.4s",
+                    "fcvtn2 {h:v}.8h, {b:v}.4s",
+                    a = in(vreg) f0, b = in(vreg) f1, h = out(vreg) hv,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+                vst1q_u16(pk, hv);
+            },
+        );
     }
 }
 

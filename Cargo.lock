@@ -1630,15 +1630,15 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "open-ax8860-client"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d316f50e9c742dd5e67ee867cfa5c3bd41694be3d48faa883d257e8a4b4fe10a"
+checksum = "6025362041674c68066f1d65d85205f714fb4d7c94a0a18909b64bb8f3f4419d"
 
 [[package]]
 name = "open-ax8860-sim"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3e5266ffe8eda72f8384722edcf872d07638e3479a3fc70126e26a4a357dc4f"
+checksum = "60d48f5a0e0775c7b927ed23840ab5aeec4a71a54446c87494a3d63828bf424e"
 dependencies = [
  "open-ax8860-client",
  "open-ax8860-tinyc",
@@ -1646,9 +1646,9 @@ dependencies = [
 
 [[package]]
 name = "open-ax8860-tinyc"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6caf7d8b2da59f3c2531d4efef8d054c3d91aa2e7275f5e868b11a288619381"
+checksum = "a4da38aa1046246baa66753efa924f7adc23ace6baabefbb20474fddd7c00f7e"
 dependencies = [
  "flatbuffers",
 ]
@@ -2627,9 +2627,14 @@ dependencies = [
  "open-ax8860-sim",
  "open-ax8860-tinyc",
  "serde_json",
+ "tessera-ax8860-kernels",
  "tessera-gpukit",
  "tessera-mem",
 ]
+
+[[package]]
+name = "tessera-ax8860-kernels"
+version = "0.1.0"
 
 [[package]]
 name = "tessera-ax8860-linear"

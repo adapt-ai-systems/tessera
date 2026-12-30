@@ -3597,6 +3597,7 @@ version = "0.1.0"
 name = "tessera-engine"
 version = "0.1.0"
 dependencies = [
+ "tessera-ax8860-ds41",
  "tessera-codec",
  "tessera-codec-ds41",
  "tessera-codec-glm53",

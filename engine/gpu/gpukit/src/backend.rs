@@ -100,7 +100,11 @@ fn present(backend: Backend) -> bool {
         Backend::Rocm => any(&["/dev/kfd"]),
         // Common Intel display devices must not stop a CPU run.
         Backend::Intel => false,
-        Backend::Ax8860 => any(&["/opt/lib/libax_interpreter.so"]),
+        Backend::Ax8860 => any(&[
+            "/opt/lib/libax_interpreter.so",
+            "/usr/local/axhelix/lib/libaxcl_rt.so",
+            "/usr/lib/libaxcl_rt.so",
+        ]),
     }
 }
 
@@ -161,7 +165,7 @@ fn intel_ready() -> bool {
 
 fn ax8860_ready() -> bool {
     #[cfg(feature = "ax8860")]
-    return crate::ax8860::cached_context().is_ok();
+    return crate::ax8860::cached_context().is_ok() || present(Backend::Ax8860);
     #[cfg(not(feature = "ax8860"))]
     false
 }

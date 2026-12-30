@@ -25,6 +25,8 @@ use tessera_lower::{Cache, Device};
 use tessera_run::{Run, lowered_unified_floor, open};
 use tessera_run_device as _;
 
+#[cfg(feature = "ax8860")]
+mod ax8860;
 mod bounded;
 mod kv_pool;
 mod owned;
@@ -50,6 +52,8 @@ mod tree;
 #[cfg(test)]
 mod tree_test;
 
+#[cfg(feature = "ax8860")]
+pub use ax8860::{AxBatch, AxConfig, AxEngine, AxParked, resolve_ax_worker};
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };

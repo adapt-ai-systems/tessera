@@ -183,6 +183,16 @@ impl LiveSink for tessera_engine::Batch<'_> {
     }
 }
 
+#[cfg(feature = "ax8860")]
+impl LiveSink for tessera_engine::AxBatch<'_> {
+    fn submit_job(&mut self, request: tessera_engine::Request, sink: tessera_engine::Sink) {
+        self.submit(request, sink);
+    }
+    fn as_live(&mut self) -> Option<&mut dyn tessera_engine::LiveBatch> {
+        Some(self)
+    }
+}
+
 /// Runs control commands, then yields before compute commands and submits.
 pub(super) fn drain_jobs(
     batch: &mut impl LiveSink,

@@ -122,6 +122,8 @@ pub struct Options {
     pub max_model_len_explicit: bool,
     /// Answers in flight at once.
     pub slots: usize,
+    /// Whether `--slots` was set explicitly.
+    pub slots_explicit: bool,
     /// Optional row cap per batched step.
     pub max_batch_rows: Option<usize>,
     /// Optional KV cache form: f32, bf16, fp8, int4 or nvfp4.
@@ -233,6 +235,7 @@ impl Default for Options {
             max_model_len: 4096,
             max_model_len_explicit: false,
             slots: 4,
+            slots_explicit: false,
             max_batch_rows: None,
             kv_dtype: None,
             act_dtype: None,
@@ -387,7 +390,7 @@ impl Options {
             "--max-model-len" => {
                 (self.max_model_len, self.max_model_len_explicit) = (value.parse().ok()?, true);
             }
-            "--slots" => self.slots = value.parse().ok()?,
+            "--slots" => (self.slots, self.slots_explicit) = (value.parse().ok()?, true),
             "--max-batch-rows" => {
                 self.max_batch_rows = Some(value.parse().ok().filter(|&n| n > 0)?)
             }

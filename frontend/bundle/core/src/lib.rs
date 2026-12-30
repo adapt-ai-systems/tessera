@@ -2,6 +2,7 @@
 
 pub mod arch;
 pub mod family;
+mod meta;
 pub mod names;
 #[cfg(test)]
 mod names_test;
@@ -20,6 +21,7 @@ mod stream_test;
 pub mod testing;
 
 pub use arch::architectures;
+pub use meta::{ModelMeta, load_meta};
 pub use overlay::{apply_overlays, overlays_touch_embed};
 pub use repack::{prepare_bundle, repack_head, repack_hidden, repack_mxfp4p};
 pub use stream::{Loaded, Pager, streamed};
@@ -304,6 +306,19 @@ impl Overrides {
     /// Allows an unverified GGUF chat template to load.
     pub fn trust_template(&mut self) {
         self.trust_template = true;
+    }
+
+    /// Whether `file` has an explicit recipe override entry.
+    pub(crate) fn has_file(&self, file: &str) -> bool {
+        self.files.contains_key(file)
+    }
+
+    /// Optional `--layers` override from `config.json`.
+    pub fn layer_limit(&self) -> Option<usize> {
+        let obj = self.files.get("config.json")?.as_object()?;
+        obj.get(tessera_engine::hf::LAYERS.name)?
+            .as_u64()
+            .map(|n| n as usize)
     }
 
     /// Keeps untied token embeddings on device.
@@ -919,7 +934,7 @@ pub fn hidden_step(
 }
 
 /// End ids from `generation_config.json` and its recipe table.
-fn generation_stops(dir: &Path, overrides: &Overrides) -> Result<Vec<u32>, Failure> {
+pub(crate) fn generation_stops(dir: &Path, overrides: &Overrides) -> Result<Vec<u32>, Failure> {
     const FILE: &str = "generation_config.json";
     let path = dir.join(FILE);
     if !path.is_file() && !overrides.files.contains_key(FILE) {
@@ -945,43 +960,15 @@ fn dressed(
     audio: Option<DecoderAudio>,
     overrides: &Overrides,
 ) -> Result<Bundle, Box<dyn Error + Send + Sync>> {
-    let tokenizer = Hf::open_dir(dir)?;
-    let tok_path = dir.join("tokenizer_config.json");
-    let tekken = dir.join("tekken.json").is_file();
-    let tok_cfg = if tok_path.is_file() || overrides.files.contains_key("tokenizer_config.json") {
-        overrides.merged("tokenizer_config.json", &tok_path)?
-    } else if tekken {
-        "{}".into()
-    } else {
-        overrides.merged("tokenizer_config.json", &tok_path)?
-    };
-    let chat = ChatConfig {
-        dir: dir.to_owned(),
-        text: tok_cfg,
-    };
-    let mut stop = generation_stops(dir, overrides)?;
-    // Without `generation_config.json`, stop on the config's end token.
-    if stop.is_empty()
-        && let Some(id) = tessera_chat::ChatSettings::read(dir, &chat.text)?
-            .templated_eos()
-            .and_then(|t| tokenizer.id(t))
-    {
-        stop.push(id);
-    }
-    if stop.is_empty()
-        && tekken
-        && let Some(id) = tokenizer.id("</s>")
-    {
-        stop.push(id);
-    }
+    let meta = meta::load_meta(dir, overrides)?;
     Ok(Bundle {
         graph,
         weights,
         pins: Some(pins),
-        tokenizer,
-        chat: Some(chat),
-        stop,
-        config,
+        tokenizer: meta.tokenizer,
+        chat: Some(meta.chat),
+        stop: meta.stop,
+        config: config.or(meta.config),
         ple,
         vision,
         audio,

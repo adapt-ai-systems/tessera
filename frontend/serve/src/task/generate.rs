@@ -49,6 +49,9 @@ super::serve_entry!("generate" {
         Flag::text("--recall-embed", "<dir>"),
         crate::recall::TOP_K,
         crate::recall::MAX_CHARS,
+        Flag::text("--ax8860-worker", "<path>"),
+        Flag::count("--ax8860-c2c-channels", "<1|2>"),
+        Flag::switch("--ax8860-mtp"),
     ],
     open,
 });
@@ -780,6 +783,10 @@ pub(crate) fn open_towers(
 
 /// Loads the generator, fills the slot, then steps jobs.
 pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
+    #[cfg(feature = "ax8860")]
+    if settings.gpu() == Some(tessera_engine::Backend::Ax8860) {
+        return super::ax8860::open(load, settings);
+    }
     let o = load.options;
     let bounded = super::bounded::config(o)?;
     let recall = crate::recall::open(load, &settings)?;

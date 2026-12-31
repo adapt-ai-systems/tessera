@@ -1,0 +1,355 @@
+# Multi-slot per-core causal depthwise Conv1D (decode & prefill, no O(slots*batch) broadcast).
+#
+# Modes:
+#   - `prefill = 0` (multi-slot decode, 1 token per slot):
+#       * When `slots >= cores`: each core owns `slots / cores` complete slots (`s = core * own_slots + m`)
+#         and tiles channels by `tile_c`, running `min(4, own_slots)` slots across `teng[0..3]`.
+#       * When `slots < cores` (e.g. `slots = 1`): splits channels across cores (`width / cores`).
+#       * Honors `position[s] == 0` state reset identically to `conv.axk`.
+#   - `prefill = 1` (sequence prefill, `batch` consecutive tokens per slot):
+#       * Splits channels across cores (or slots if `slots >= cores`), processes `row_tile` rows per segment.
+#
+# Knobs: `tile_c`, `seg_slots`, `row_tile`, `s_bufs`.
+kernel conv_multislot
+
+param n_cores = 4 in [1, 4]
+param prefill = 0 in [0, 1]
+param slots = 8
+param batch = 1
+param width = 2048
+param taps = 4
+param dilation = 1
+param dynamic = 0 in [0, 1]
+param fp32_x = 0 in [0, 1]
+param fp32_w = 0 in [0, 1]
+param fp32_out = 0 in [0, 1]
+param tile_c = 512
+param seg_slots = 16 in 1..=64
+param row_tile = 32
+param s_bufs = 2 in [1, 2]
+param w_tap_major = 1 in [0, 1]
+
+cores n_cores
+
+let hist = (taps - 1) * dilation
+let split_slots = (prefill == 0) && (slots >= cores) && (slots % cores == 0)
+let own_slots = slots / cores * split_slots + slots * (1 - split_slots)
+let slot_base = core * own_slots * split_slots
+let groups = div_ceil(width, 16)
+let g_start = (core * groups / cores) * (1 - split_slots)
+let g_end = ((core + 1) * groups / cores) * (1 - split_slots) + groups * split_slots
+let c_begin = g_start * 16
+let c_end = min(width, g_end * 16)
+let c_own = c_end - c_begin
+let total_rows = slots * (prefill == 0) + slots * batch * (prefill == 1)
+
+assert taps >= 2, "conv needs at least two taps"
+assert dilation >= 1, "dilation must be positive"
+assert c_own > 0, "each core must own channels"
+assert prefill == 1 || batch == 1 || batch == slots, "decode expects batch == 1 or batch == slots"
+
+if fp32_x == 1 {
+    input x fp32[total_rows, width]
+} else {
+    input x bf16[total_rows, width]
+}
+if dynamic == 1 {
+    if fp32_w == 1 {
+        input w fp32[total_rows, width, taps]
+    } else {
+        input w bf16[total_rows, width, taps]
+    }
+} else {
+    if w_tap_major == 1 {
+        if fp32_w == 1 {
+            input w fp32[taps, width]
+        } else {
+            input w bf16[taps, width]
+        }
+    } else {
+        if fp32_w == 1 {
+            input w fp32[width, taps]
+        } else {
+            input w bf16[width, taps]
+        }
+    }
+}
+if prefill == 0 {
+    input position s32[slots]
+    input state_in fp32[slots * hist, width]
+}
+if fp32_out == 1 {
+    output out fp32[total_rows, width]
+} else {
+    output out bf16[total_rows, width]
+}
+if prefill == 0 {
+    output state_out fp32[slots * hist, width]
+}
+
+include "ids.axk"
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+
+def clear(to, value) {
+    to[:] = teng.min(value, value)
+}
+
+def load_taps_static(wt, c0, c_len, c_pad, one32) {
+    if w_tap_major == 1 {
+        if fp32_w == 1 {
+            wt[:, ..c_len] = load w[:, c0..+c_len] on sdma[0]
+        } else {
+            buffer w16 bf16[taps, c_pad]
+            w16[:, ..c_len] = load w[:, c0..+c_len] on sdma[0]
+            wt[:] = teng.mul(w16, one32) on teng[0]
+        }
+    } else {
+        for j in 0..taps {
+            if fp32_w == 1 {
+                buffer col fp32[c_pad, 8]
+                col[..c_len, ..1] = load w[c0..+c_len, j..+1] on sdma[j % 2]
+                wt[j..+1, :] = dau.pack(col[:, ..1]) on dau[j % 4]
+            } else {
+                buffer col bf16[c_pad, 16]
+                col[..c_len, ..1] = load w[c0..+c_len, j..+1] on sdma[j % 2]
+                narrow = dau.pack(col[:, ..1]) on dau[j % 4]
+                wt[j..+1, :] = teng.mul(bf16[1, c_pad] of narrow, one32) on teng[j % 4]
+            }
+        }
+    }
+}
+
+def load_taps_dyn(wt, row, c0, c_len, c_pad, one32, unit) {
+    for j in 0..taps {
+        if fp32_w == 1 {
+            buffer col fp32[c_pad, 8]
+            col[..c_len, ..1] = load w[row, c0..+c_len, j..+1] on sdma[j % 2]
+            wt[j..+1, :] = dau.pack(col[:, ..1]) on dau[unit]
+        } else {
+            buffer col bf16[c_pad, 16]
+            col[..c_len, ..1] = load w[row, c0..+c_len, j..+1] on sdma[j % 2]
+            narrow = dau.pack(col[:, ..1]) on dau[unit]
+            wt[j..+1, :] = teng.mul(bf16[1, c_pad] of narrow, one32) on teng[unit]
+        }
+    }
+}
+
+def load_x_row(dst, row, c0, c_len, c_pad, one32, sd_u, tg_u) {
+    if fp32_x == 1 {
+        dst[..1, ..c_len] = load x[row..+1, c0..+c_len] on sdma[sd_u]
+    } else {
+        buffer narrow bf16[1, c_pad]
+        narrow[..1, ..c_len] = load x[row..+1, c0..+c_len] on sdma[sd_u]
+        dst[:] = teng.mul(narrow, one32) on teng[tg_u]
+    }
+}
+
+if prefill == 0 {
+    let pos_pad = div_ceil(own_slots, 8) * 8
+    let n_cblk = div_ceil(c_own, tile_c)
+    let n_sseg = div_ceil(own_slots, seg_slots)
+    let use_keep_pos = (n_cblk > 1) || (n_sseg > 1)
+
+    if use_keep_pos {
+        segment {
+            keep buffer keep_st fp32[pos_pad, 1]
+            one32 = load unity32
+            zero = load zero32
+            buffer pos_i s32[1, pos_pad]
+            pos_i[0, ..own_slots] = load position[slot_base..+own_slots] on sdma[0]
+            for m in own_slots..pos_pad {
+                pos_i[0, m..+1] = load position[slot_base..+1] on sdma[0]
+            }
+            buffer pos_f fp32[pos_pad, 1]
+            to_values(pos_f, pos_i, pos_pad)
+            # keep_st[m] = 0 if pos == 0 else 1 (min(pos, 1))
+            keep_st[:] = teng.min(pos_f, one32) on teng[0]
+            keep_st[:] = teng.max(keep_st, zero) on teng[0]
+        }
+        for c_blk in 0..n_cblk {
+            let c0 = c_begin + c_blk * tile_c
+            let c_len = min(tile_c, c_end - c0)
+            let c_pad = div_ceil(c_len, 16) * 16
+            for sseg in 0..n_sseg {
+                let m0 = sseg * seg_slots
+                let m1 = min(own_slots, m0 + seg_slots)
+                let seg_m = m1 - m0
+                segment {
+                    one32 = load unity32
+                    buffer wt_s fp32[taps, c_pad]
+                    if dynamic == 0 {
+                        load_taps_static(wt_s, c0, c_len, c_pad, one32)
+                    }
+                    buffer st[s_bufs] fp32[hist, c_pad]
+                    buffer st_next[seg_m] fp32[hist, c_pad]
+                    buffer xr[s_bufs] fp32[1, c_pad]
+                    buffer yr[seg_m] fp32[1, c_pad]
+                    buffer yr16[seg_m] bf16[1, c_pad]
+                    buffer wt_d fp32[taps, c_pad]
+                    for lm in 0..seg_m {
+                        let m = m0 + lm
+                        let s = slot_base + m
+                        let b = lm % s_bufs
+                        let u = lm % 4
+                        st[b][:, ..c_len] = load state_in[s * hist..+hist, c0..+c_len] on sdma[0]
+                        load_x_row(xr[b], s, c0, c_len, c_pad, one32, 0, u)
+                        st[b][:] = teng.mul(st[b], keep_st[m..+1, :]) on teng[u]
+                        if dynamic == 1 {
+                            load_taps_dyn(wt_d, s, c0, c_len, c_pad, one32, u)
+                            yr[lm][:] = teng.mul(xr[b], wt_d[taps - 1..+1, :]) on teng[u]
+                            for j in 0..taps - 1 {
+                                yr[lm][:] = teng.mul_add(st[b][j * dilation..+1, :], wt_d[j..+1, :], yr[lm]) on teng[u]
+                            }
+                        } else {
+                            yr[lm][:] = teng.mul(xr[b], wt_s[taps - 1..+1, :]) on teng[u]
+                            for j in 0..taps - 1 {
+                                yr[lm][:] = teng.mul_add(st[b][j * dilation..+1, :], wt_s[j..+1, :], yr[lm]) on teng[u]
+                            }
+                        }
+                        if fp32_out == 1 {
+                            out[s..+1, c0..+c_len] = store yr[lm][..1, ..c_len] on sdma[1]
+                        } else {
+                            yr16[lm][:] = teng.mul(yr[lm], one32) on teng[u]
+                            out[s..+1, c0..+c_len] = store yr16[lm][..1, ..c_len] on sdma[1]
+                        }
+                        for k in 0..hist - 1 {
+                            st_next[lm][k..+1, :] = teng.mul(st[b][k + 1..+1, :], one32) on teng[u]
+                        }
+                        st_next[lm][hist - 1..+1, :] = teng.mul(xr[b], one32) on teng[u]
+                        state_out[s * hist..+hist, c0..+c_len] = store st_next[lm][:, ..c_len] on sdma[1]
+                    }
+                }
+            }
+        }
+    } else {
+        # Single-segment fast path: 0 iDMA segment reloads!
+        let c0 = c_begin
+        let c_len = c_own
+        let c_pad = div_ceil(c_len, 16) * 16
+        segment {
+            one32 = load unity32
+            zero = load zero32
+            buffer pos_i s32[1, pos_pad]
+            pos_i[0, ..own_slots] = load position[slot_base..+own_slots] on sdma[0]
+            for m in own_slots..pos_pad {
+                pos_i[0, m..+1] = load position[slot_base..+1] on sdma[0]
+            }
+            buffer pos_f fp32[pos_pad, 1]
+            to_values(pos_f, pos_i, pos_pad)
+            buffer keep_st fp32[pos_pad, 1]
+            keep_st[:] = teng.min(pos_f, one32) on teng[0]
+            keep_st[:] = teng.max(keep_st, zero) on teng[0]
+
+            buffer wt_s fp32[taps, c_pad]
+            if dynamic == 0 {
+                load_taps_static(wt_s, c0, c_len, c_pad, one32)
+            }
+            buffer st[s_bufs] fp32[hist, c_pad]
+            buffer st_next[own_slots] fp32[hist, c_pad]
+            buffer xr[s_bufs] fp32[1, c_pad]
+            buffer yr[own_slots] fp32[1, c_pad]
+            buffer yr16[own_slots] bf16[1, c_pad]
+            buffer wt_d fp32[taps, c_pad]
+            for m in 0..own_slots {
+                let s = slot_base + m
+                let b = m % s_bufs
+                let u = m % 4
+                st[b][:, ..c_len] = load state_in[s * hist..+hist, c0..+c_len] on sdma[0]
+                load_x_row(xr[b], s, c0, c_len, c_pad, one32, 0, u)
+                st[b][:] = teng.mul(st[b], keep_st[m..+1, :]) on teng[u]
+                if dynamic == 1 {
+                    load_taps_dyn(wt_d, s, c0, c_len, c_pad, one32, u)
+                    yr[m][:] = teng.mul(xr[b], wt_d[taps - 1..+1, :]) on teng[u]
+                    for j in 0..taps - 1 {
+                        yr[m][:] = teng.mul_add(st[b][j * dilation..+1, :], wt_d[j..+1, :], yr[m]) on teng[u]
+                    }
+                } else {
+                    yr[m][:] = teng.mul(xr[b], wt_s[taps - 1..+1, :]) on teng[u]
+                    for j in 0..taps - 1 {
+                        yr[m][:] = teng.mul_add(st[b][j * dilation..+1, :], wt_s[j..+1, :], yr[m]) on teng[u]
+                    }
+                }
+                if fp32_out == 1 {
+                    out[s..+1, c0..+c_len] = store yr[m][..1, ..c_len] on sdma[1]
+                } else {
+                    yr16[m][:] = teng.mul(yr[m], one32) on teng[u]
+                    out[s..+1, c0..+c_len] = store yr16[m][..1, ..c_len] on sdma[1]
+                }
+                for k in 0..hist - 1 {
+                    st_next[m][k..+1, :] = teng.mul(st[b][k + 1..+1, :], one32) on teng[u]
+                }
+                st_next[m][hist - 1..+1, :] = teng.mul(xr[b], one32) on teng[u]
+                state_out[s * hist..+hist, c0..+c_len] = store st_next[m][:, ..c_len] on sdma[1]
+            }
+        }
+    }
+} else {
+    # Prefill mode: batch consecutive tokens per slot, tiled by `tile_c` and `row_tile`.
+    for c_blk in 0..div_ceil(c_own, tile_c) {
+        let c0 = c_begin + c_blk * tile_c
+        let c_len = min(tile_c, c_end - c0)
+        let c_pad = div_ceil(c_len, 16) * 16
+        segment {
+            one32 = load unity32
+            zero = load zero32
+            keep buffer wt_s fp32[taps, c_pad]
+            keep buffer st fp32[hist, c_pad]
+            if dynamic == 0 {
+                load_taps_static(wt_s, c0, c_len, c_pad, one32)
+            }
+            clear(st, zero)
+        }
+        for s in 0..slots {
+            if s > 0 {
+                segment {
+                    zero = load zero32
+                    clear(st, zero)
+                }
+            }
+            for pass in 0..div_ceil(batch, row_tile) {
+                let from_t = pass * row_tile
+                let count = min(row_tile, batch - from_t)
+                segment {
+                    one32 = load unity32
+                    buffer xs fp32[count, c_pad]
+                    buffer ys fp32[count, c_pad]
+                    if fp32_x == 1 {
+                        xs[..count, ..c_len] = load x[s * batch + from_t..+count, c0..+c_len] on sdma[0]
+                    } else {
+                        buffer narrow bf16[count, c_pad]
+                        narrow[..count, ..c_len] = load x[s * batch + from_t..+count, c0..+c_len] on sdma[0]
+                        xs[:] = teng.mul(narrow, one32) on teng[0]
+                    }
+                    buffer wt_d fp32[taps, c_pad]
+                    for t in 0..count {
+                        let u = t % 4
+                        if dynamic == 1 {
+                            load_taps_dyn(wt_d, s * batch + from_t + t, c0, c_len, c_pad, one32, u)
+                            ys[t..+1, :] = teng.mul(xs[t..+1, :], wt_d[taps - 1..+1, :]) on teng[u]
+                            for j in 0..taps - 1 {
+                                ys[t..+1, :] = teng.mul_add(st[j * dilation..+1, :], wt_d[j..+1, :], ys[t..+1, :]) on teng[u]
+                            }
+                        } else {
+                            ys[t..+1, :] = teng.mul(xs[t..+1, :], wt_s[taps - 1..+1, :]) on teng[u]
+                            for j in 0..taps - 1 {
+                                ys[t..+1, :] = teng.mul_add(st[j * dilation..+1, :], wt_s[j..+1, :], ys[t..+1, :]) on teng[u]
+                            }
+                        }
+                        for k in 0..hist - 1 {
+                            st[k..+1, :] = teng.mul(st[k + 1..+1, :], one32) on teng[u]
+                        }
+                        st[hist - 1..+1, :] = teng.mul(xs[t..+1, :], one32) on teng[u]
+                    }
+                    if fp32_out == 1 {
+                        out[s * batch + from_t..+count, c0..+c_len] = store ys[..count, ..c_len] on sdma[1]
+                    } else {
+                        buffer y16 bf16[count, c_pad]
+                        y16[:] = teng.mul(ys, one32) on teng[0]
+                        out[s * batch + from_t..+count, c0..+c_len] = store y16[..count, ..c_len] on sdma[1]
+                    }
+                }
+            }
+        }
+    }
+}

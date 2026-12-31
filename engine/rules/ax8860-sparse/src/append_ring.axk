@@ -1,0 +1,110 @@
+# Ring-buffer append: kept[slots[r] * cap + (positions[r] % cap)] = x[r].
+kernel append_ring
+
+param batch = 1
+param width = 512
+param slots = 2
+param cap = 16
+param fp32_rows = 0 in [0, 1]
+param fp32_kept = 0 in [0, 1]
+param rows = 64
+
+let total = slots * cap
+assert total <= 1 << 23, "row index must be exact in fp32"
+assert cap >= 1, "ring capacity must be positive"
+
+if fp32_rows == 1 {
+    input x fp32[batch, width]
+} else {
+    input x bf16[batch, width]
+}
+input slot s32[batch]
+input position s32[batch]
+if fp32_kept == 1 {
+    output kept fp32[total, width]
+} else {
+    output kept bf16[total, width]
+}
+
+include "ids.axk"
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+const cap_f = teng.fp32(1.0 * cap)
+const cap_m1 = teng.fp32(1.0 * (cap - 1))
+const inv_cap = teng.fp32(1.0 / cap)
+const cap_shift = teng.fp32(0.5 - 0.5 / cap)
+
+def fill(data, first, count, all) {
+    data[..count, :] = load x[first..+count, :] on sdma[0]
+    for i in count..all {
+        data[i, :] = load x[first + count - 1, :] on sdma[0]
+    }
+}
+
+for block in 0..div_ceil(batch, rows) {
+    segment {
+        let first = block * rows
+        let count = min(rows, batch - first)
+        let all = div_ceil(count, 8) * 8
+        buffer ids s32[2, all]
+        ids[0, ..count] = load slot[first..+count] on sdma[0]
+        ids[1, ..count] = load position[first..+count] on sdma[1]
+        for i in count..all {
+            ids[0, i..+1] = load slot[first + count - 1..+1] on sdma[0]
+            ids[1, i..+1] = load position[first + count - 1..+1] on sdma[1]
+        }
+        buffer values fp32[2 * all, 1]
+        to_values(values, ids, 2 * all)
+        one = load unity32
+        zero = load zero32
+        m_one = load minus_one
+        cf = load cap_f
+        cm1 = load cap_m1
+        ic = load inv_cap
+        sh = load cap_shift
+        base = load whole
+        let ps = values[all.., :]
+        buffer q fp32[all, 1]
+        buffer rem fp32[all, 1]
+        buffer corr fp32[all, 1]
+        q[:] = teng.mul_sub(ps, ic, sh) on teng[0]
+        q[:] = teng.add(q, base) on teng[0]
+        q[:] = teng.sub(q, base) on teng[0]
+        rem[:] = teng.mul_sub(q, cf, ps) on teng[0]
+        rem[:] = teng.sub(zero, rem) on teng[0]
+        corr[:] = teng.max(rem, m_one) on teng[0]
+        corr[:] = teng.min(corr, zero) on teng[0]
+        q[:] = teng.add(q, corr) on teng[0]
+        rem[:] = teng.sub(rem, cm1) on teng[0]
+        corr[:] = teng.min(rem, one) on teng[0]
+        corr[:] = teng.max(corr, zero) on teng[0]
+        q[:] = teng.add(q, corr) on teng[0]
+        rem[:] = teng.mul_sub(q, cf, ps) on teng[0]
+        rem[:] = teng.sub(zero, rem) on teng[0]
+        buffer number fp32[all, 1]
+        number[:] = teng.mul_add(values[..all, :], cf, rem) on teng[0]
+        buffer list s32[all]
+        to_s32(list, number, all)
+        if fp32_rows == 1 {
+            buffer data fp32[all, width]
+            fill(data, first, count, all)
+            if fp32_kept == 1 {
+                kept[list, :] = store data on sdma[1]
+            } else {
+                buffer other bf16[all, width]
+                other[:] = teng.mul(data, one) on teng[1]
+                kept[list, :] = store other on sdma[1]
+            }
+        } else {
+            buffer data bf16[all, width]
+            fill(data, first, count, all)
+            if fp32_kept == 0 {
+                kept[list, :] = store data on sdma[1]
+            } else {
+                buffer other fp32[all, width]
+                other[:] = teng.mul(data, one) on teng[1]
+                kept[list, :] = store other on sdma[1]
+            }
+        }
+    }
+}

@@ -1,0 +1,113 @@
+# Weighted sum (Mix), Mean, or Max along the middle axis of [outer, count, inner].
+kernel axis_reduce
+
+param n_cores = 1 in [1, 4]
+param outer = 1
+param count = 4
+param inner = 64
+# 0 = Mix, 1 = Mean, 2 = Max.
+param mode = 0 in 0..=2
+param fp32_x = 1 in [0, 1]
+param fp32_w = 1 in [0, 1]
+param fp32_out = 1 in [0, 1]
+param tile_i = 128
+
+cores n_cores
+
+let o_start = core * outer / cores
+let o_own = (core + 1) * outer / cores - o_start
+assert o_own > 0, "each core must own rows"
+
+if fp32_x == 1 {
+    input x fp32[outer, count, inner]
+} else {
+    input x bf16[outer, count, inner]
+}
+if mode == 0 {
+    if fp32_w == 1 {
+        input w fp32[outer, count]
+    } else {
+        input w bf16[outer, count]
+    }
+}
+if fp32_out == 1 {
+    output out fp32[outer, inner]
+} else {
+    output out bf16[outer, inner]
+}
+
+include "constants"
+const unity32 = teng.fp32(1.0)
+
+def load_slice(dst, o, t, i0, i_len, i_pad, one32) {
+    if fp32_x == 1 {
+        dst[:, ..i_len] = load x[o, t..+1, i0..+i_len] on sdma[0]
+    } else {
+        buffer narrow bf16[1, i_pad]
+        narrow[:, ..i_len] = load x[o, t..+1, i0..+i_len] on sdma[0]
+        dst[:] = teng.mul(narrow, one32) on teng[0]
+    }
+}
+
+def load_w(dst, o, t, one32) {
+    if fp32_w == 1 {
+        buffer tmp fp32[1, 8]
+        tmp[:, ..1] = load w[o, t..+1] on sdma[1]
+        dst[:] = teng.mul(tmp[:, ..1], one32) on teng[0]
+    } else {
+        buffer tmp bf16[1, 16]
+        tmp[:, ..1] = load w[o, t..+1] on sdma[1]
+        dst[:] = teng.mul(tmp[:, ..1], one32) on teng[0]
+    }
+}
+
+for o_i in 0..o_own {
+    let o = o_start + o_i
+    for i_blk in 0..div_ceil(inner, tile_i) {
+        let i0 = i_blk * tile_i
+        let i_len = min(tile_i, inner - i0)
+        let i_pad = div_ceil(i_len, 16) * 16
+        segment {
+            one32 = load unity32
+            buffer acc fp32[1, i_pad]
+            buffer cur fp32[1, i_pad]
+            buffer wt fp32[1, 8]
+            for t in 0..count {
+                load_slice(cur, o, t, i0, i_len, i_pad, one32)
+                if mode == 0 {
+                    load_w(wt, o, t, one32)
+                    if t == 0 {
+                        acc[:] = teng.mul(cur, wt[:, ..1]) on teng[0]
+                    } else {
+                        acc[:] = teng.mul_add(cur, wt[:, ..1], acc) on teng[0]
+                    }
+                }
+                if mode == 1 {
+                    if t == 0 {
+                        acc[:] = teng.mul(cur, one32) on teng[0]
+                    } else {
+                        acc[:] = teng.add(acc, cur) on teng[0]
+                    }
+                }
+                if mode == 2 {
+                    if t == 0 {
+                        acc[:] = teng.mul(cur, one32) on teng[0]
+                    } else {
+                        acc[:] = teng.max(acc, cur) on teng[0]
+                    }
+                }
+            }
+            if mode == 1 {
+                inv = load inv_count
+                acc[:] = teng.mul(acc, inv) on teng[0]
+            }
+            if fp32_out == 1 {
+                out[o..+1, i0..+i_len] = store acc[:, ..i_len] on sdma[1]
+            } else {
+                buffer narrow bf16[1, i_pad]
+                narrow[:] = teng.mul(acc, one32) on teng[1]
+                out[o..+1, i0..+i_len] = store narrow[:, ..i_len] on sdma[1]
+            }
+        }
+    }
+}

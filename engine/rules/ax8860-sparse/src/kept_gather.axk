@@ -1,0 +1,100 @@
+# Gather sequences from a dense kept table [slots, context, feat].
+kernel kept_gather
+
+param n_cores = 1 in [1, 4]
+param rows = 1
+param slots = 1
+param context = 16
+param keys = 16
+param feat = 32
+param tile_k = 16
+param fp32_table = 1 in [0, 1]
+param fp32_out = 1 in [0, 1]
+param tile_f = 256
+
+cores n_cores
+
+let r_start = core * rows / cores
+let r_own = (core + 1) * rows / cores - r_start
+let rows_pad = div_ceil(rows, 8) * 8
+assert r_own > 0, "each core must own rows"
+
+if fp32_table == 1 {
+    input table fp32[slots, context, feat]
+} else {
+    input table bf16[slots, context, feat]
+}
+input ids s32[rows]
+if fp32_out == 1 {
+    output out fp32[rows, keys, feat]
+} else {
+    output out bf16[rows, keys, feat]
+}
+
+include "ids.axk"
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+
+def clear(to, value) {
+    to[:] = teng.min(value, value)
+}
+
+segment {
+    keep buffer all_ids fp32[rows_pad, 1]
+    buffer raw_ids s32[rows_pad]
+    raw_ids[..rows] = load ids[..rows] on sdma[0]
+    for r in rows..rows_pad {
+        raw_ids[r..+1] = load ids[..1] on sdma[0]
+    }
+    to_values_u32(all_ids, raw_ids, rows_pad)
+}
+
+for ri in 0..r_own {
+    let r = r_start + ri
+    for fb in 0..div_ceil(feat, tile_f) {
+        let f0 = fb * tile_f
+        let f_len = min(tile_f, feat - f0)
+        let f_pad = div_ceil(f_len, 16) * 16
+        for kb in 0..div_ceil(keys, tile_k) {
+            let k0 = kb * tile_k
+            let k_len = min(tile_k, keys - k0)
+            segment {
+                one32 = load unity32
+                z0 = load zero32
+                buffer sv fp32[1, 8]
+                buffer m fp32[1, 8]
+                buffer cur fp32[k_len, f_pad]
+                buffer acc fp32[k_len, f_pad]
+                clear(sv, z0)
+                for s in 0..slots {
+                    if s > 0 {
+                        sv[:] = teng.add(sv, one32) on teng[0]
+                    }
+                    m[:] = teng.sub(sv, all_ids[r..+1, :]) on teng[0]
+                    m[:] = teng.mul(m, m) on teng[0]
+                    m[:] = teng.sub(one32, m) on teng[0]
+                    m[:] = teng.max(m, z0) on teng[0]
+                    if fp32_table == 1 {
+                        cur[:, ..f_len] = load table[s, k0..+k_len, f0..+f_len] on sdma[0]
+                    } else {
+                        buffer lo bf16[k_len, f_pad]
+                        lo[:, ..f_len] = load table[s, k0..+k_len, f0..+f_len] on sdma[0]
+                        cur[:] = teng.mul(lo, one32) on teng[0]
+                    }
+                    if s == 0 {
+                        acc[:] = teng.mul(cur, m[:, ..1]) on teng[0]
+                    } else {
+                        acc[:] = teng.mul_add(cur, m[:, ..1], acc) on teng[0]
+                    }
+                }
+                if fp32_out == 1 {
+                    out[r, k0..+k_len, f0..+f_len] = store acc[:, ..f_len] on sdma[1]
+                } else {
+                    buffer out_lo bf16[k_len, f_pad]
+                    out_lo[:] = teng.mul(acc, one32) on teng[0]
+                    out[r, k0..+k_len, f0..+f_len] = store out_lo[:, ..f_len] on sdma[1]
+                }
+            }
+        }
+    }
+}

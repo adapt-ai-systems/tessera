@@ -2657,6 +2657,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-ax8860-delta"
+version = "0.1.0"
+dependencies = [
+ "open-ax8860-tinyc",
+ "tessera-ax8860-axk",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-rules",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-ax8860-linear"
 version = "0.1.0"
 dependencies = [
@@ -2677,6 +2692,21 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-lower",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-ax8860-sparse"
+version = "0.1.0"
+dependencies = [
+ "open-ax8860-tinyc",
+ "tessera-ax8860-axk",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-rules",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -4967,8 +4997,10 @@ version = "0.1.0"
 dependencies = [
  "tessera-attention",
  "tessera-ax8860-attention",
+ "tessera-ax8860-delta",
  "tessera-ax8860-linear",
  "tessera-ax8860-rows",
+ "tessera-ax8860-sparse",
  "tessera-cpu",
  "tessera-cuda-attention",
  "tessera-cuda-conv",

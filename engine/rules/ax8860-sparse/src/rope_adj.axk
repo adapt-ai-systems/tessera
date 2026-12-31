@@ -1,0 +1,147 @@
+# Adjacent-pair RoPE: rotates pairs (2p, 2p+1) for each head and row.
+kernel rope_adj
+
+param n_cores = 1 in [1, 4]
+param batch = 1
+param heads = 1
+param width = 16
+param fp32_rows = 0 in [0, 1]
+param fp32_results = 0 in [0, 1]
+param row_tile = 1
+
+cores n_cores
+
+let r_start = core * batch / cores
+let r_own = (core + 1) * batch / cores - r_start
+assert r_own > 0, "each core must own rows"
+assert width % 16 == 0 && width <= 128, "width must be a multiple of 16 up to 128"
+
+if fp32_rows == 1 {
+    input x fp32[batch * heads, width]
+} else {
+    input x bf16[batch * heads, width]
+}
+input position s32[batch]
+if fp32_results == 1 {
+    output out fp32[batch * heads, width]
+} else {
+    output out bf16[batch * heads, width]
+}
+
+include "ids.axk"
+include "constants"
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+const minus_two = teng.fp32(-2.0)
+const s0 = teng.fp32(3.1415927)
+const s1 = teng.fp32(-5.1677127)
+const s2 = teng.fp32(2.550164)
+const s3 = teng.fp32(-0.5992645)
+const s4 = teng.fp32(0.08214589)
+const s5 = teng.fp32(-0.0073704309)
+const s6 = teng.fp32(0.00046630281)
+const c1 = teng.fp32(-4.934802)
+const c2 = teng.fp32(4.058712)
+const c3 = teng.fp32(-1.3352628)
+const c4 = teng.fp32(0.23533063)
+const c5 = teng.fp32(-0.025806891)
+const c6 = teng.fp32(0.0019295743)
+const c7 = teng.fp32(-0.00010463810)
+
+def poly_step(y, sq, term, unit) {
+    v = load term
+    y[:] = teng.mul_add(y, sq, v) on teng[unit]
+}
+
+for ri in 0..r_own {
+    let r = r_start + ri
+    segment {
+        one = load one_scale
+        one32 = load unity32
+        z0 = load zero32
+        base = load whole
+        down = load minus_two
+        words = load turn_words
+        let turns = fp32[6, width] of words
+        sw_w = load swap_words
+        let swap_m = bf16[128, width] of sw_w
+        buffer raw_pos s32[8]
+        raw_pos[..1] = load position[r..+1] on sdma[0]
+        buffer digits bf16[8, 4]
+        to_digits(digits, raw_pos, 8)
+        buffer t[2] fp32[1, width]
+        for part in 0..2 {
+            t[part][:] = teng.mul(digits[..1, ..1], turns[3 * part..+1, :]) on teng[part]
+            for k in 1..3 {
+                t[part][:] = teng.mul_add(digits[..1, k..k + 1], turns[3 * part + k..+1, :], t[part]) on teng[part]
+            }
+        }
+        buffer full fp32[1, width]
+        full[:] = teng.add(t[0], base) on teng[0]
+        full[:] = teng.sub(full, base) on teng[0]
+        t[0][:] = teng.sub(t[0], full) on teng[0]
+        t[0][:] = teng.add(t[0], t[1]) on teng[0]
+        buffer sq fp32[1, width]
+        sq[:] = teng.mul(t[0], t[0]) on teng[0]
+        buffer s fp32[1, width]
+        buffer c fp32[1, width]
+        ts = load s6
+        lc = load c7
+        s[:] = teng.mul(sq, ts) on teng[0]
+        c[:] = teng.mul(sq, lc) on teng[1]
+        vs5 = load s5
+        vc6 = load c6
+        s[:] = teng.add(s, vs5) on teng[0]
+        c[:] = teng.add(c, vc6) on teng[1]
+        poly_step(s, sq, s4, 0)
+        poly_step(s, sq, s3, 0)
+        poly_step(s, sq, s2, 0)
+        poly_step(s, sq, s1, 0)
+        poly_step(s, sq, s0, 0)
+        s[:] = teng.mul(s, t[0]) on teng[0]
+        poly_step(c, sq, c5, 1)
+        poly_step(c, sq, c4, 1)
+        poly_step(c, sq, c3, 1)
+        poly_step(c, sq, c2, 1)
+        poly_step(c, sq, c1, 1)
+        poly_step(c, sq, unity32, 1)
+        buffer cos_v fp32[1, width]
+        buffer sin_v fp32[1, width]
+        sq[:] = teng.mul(s, down) on teng[0]
+        cos_v[:] = teng.mul_add(sq, s, one32) on teng[0]
+        sin_v[:] = teng.mul(sq, c) on teng[1]
+        sin_v[:] = teng.sub(z0, sin_v) on teng[1]
+
+        buffer xv fp32[1, width]
+        buffer x_hi bf16[1, width]
+        buffer x_lo bf16[1, width]
+        buffer resid fp32[1, width]
+        buffer rot_hi fp32[1, 128]
+        buffer rot_lo fp32[1, 128]
+        for h in 0..heads {
+            let row = r * heads + h
+            if fp32_rows == 1 {
+                xv[:] = load x[row..+1, :] on sdma[0]
+            } else {
+                buffer n_in bf16[1, width]
+                n_in[:] = load x[row..+1, :] on sdma[0]
+                xv[:] = teng.mul(n_in, one32) on teng[0]
+            }
+            x_hi[:] = teng.mul(xv, one32) on teng[0]
+            resid[:] = teng.sub(xv, x_hi) on teng[0]
+            x_lo[:] = teng.mul(resid, one32) on teng[0]
+            rot_hi[:] = conv.bf16(x_hi, swap_m, one) on conv[0]
+            rot_lo[:] = conv.bf16(x_lo, swap_m, one) on conv[1]
+            resid[:] = teng.add(rot_hi[:, ..width], rot_lo[:, ..width]) on teng[0]
+            resid[:] = teng.mul(resid, sin_v) on teng[0]
+            xv[:] = teng.mul_add(xv, cos_v, resid) on teng[0]
+            if fp32_results == 1 {
+                out[row..+1, :] = store xv[:] on sdma[1]
+            } else {
+                buffer n_out bf16[1, width]
+                n_out[:] = teng.mul(xv, one32) on teng[0]
+                out[row..+1, :] = store n_out[:] on sdma[1]
+            }
+        }
+    }
+}

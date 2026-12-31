@@ -1,0 +1,610 @@
+# Extra row ops: 0=Softplus, 1=SignedSqrt, 2=UnitSum, 3=Rms, 4=Take, 5=Gather, 6=Cast, 7=Elem, 8=Causal, 9=Center.
+kernel extra_row
+
+param n_cores = 1 in [1, 4]
+param mode = 0 in 0..=9
+param rows = 1
+param width = 1
+param picks = 1
+param table_rows = 1
+param weighted = 0 in [0, 1]
+param fp32_x = 1 in [0, 1]
+param fp32_w = 1 in [0, 1]
+param fp32_out = 1 in [0, 1]
+# Cast: 0=u32->f, 1=f->u32, 2=f->f. Elem: 0=Add,1=Mul,2=Scale,3=Shift,4=Min,5=Max,6=Sig,7=Silu,8=Exp,9=Relu.
+param sub_op = 0 in 0..=9
+# Elem rhs span: 0=none, 1=whole [rows,width], 2=row [width], 3=one [1].
+param rhs_span = 0 in 0..=3
+param tile_w = 256
+param row_tile = 1
+
+cores n_cores
+
+let r_start = core * rows / cores
+let r_own = (core + 1) * rows / cores - r_start
+assert r_own > 0, "each core must own rows"
+assert row_tile == 1, "single-row tile"
+
+if mode == 6 && sub_op == 0 {
+    input x s32[rows, width]
+} else {
+    if mode == 5 {
+        if fp32_x == 1 {
+            input x fp32[table_rows, width]
+        } else {
+            input x bf16[table_rows, width]
+        }
+    } else {
+        if fp32_x == 1 {
+            input x fp32[rows, width]
+        } else {
+            input x bf16[rows, width]
+        }
+    }
+}
+if mode == 3 && weighted == 1 {
+    if fp32_w == 1 {
+        input w fp32[width]
+    } else {
+        input w bf16[width]
+    }
+}
+if mode == 7 && rhs_span == 1 {
+    if fp32_w == 1 {
+        input w fp32[rows, width]
+    } else {
+        input w bf16[rows, width]
+    }
+}
+if mode == 7 && rhs_span == 2 {
+    if fp32_w == 1 {
+        input w fp32[width]
+    } else {
+        input w bf16[width]
+    }
+}
+if mode == 7 && rhs_span == 3 {
+    if fp32_w == 1 {
+        input w fp32[1]
+    } else {
+        input w bf16[1]
+    }
+}
+if mode == 4 {
+    input ids s32[rows, picks]
+}
+if mode == 5 {
+    input ids s32[rows]
+}
+if mode == 8 {
+    input ids s32[table_rows]
+}
+
+if mode == 4 {
+    if fp32_out == 1 {
+        output out fp32[rows, picks]
+    } else {
+        output out bf16[rows, picks]
+    }
+} else {
+    if mode == 6 && sub_op == 1 {
+        output out s32[rows, width]
+    } else {
+        if fp32_out == 1 {
+            output out fp32[rows, width]
+        } else {
+            output out bf16[rows, width]
+        }
+    }
+}
+
+include "ids.axk"
+include "constants"
+
+const exp2_table = teng.exp2_table()
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+const neg_one32 = teng.fp32(-1.0)
+const two32 = teng.fp32(2.0)
+const log2_e = teng.fp32(1.4426950408889634)
+const neg_log2_e = teng.fp32(-1.4426950408889634)
+const c_c1 = teng.fp32(2.0)
+const c_c3 = teng.fp32(0.6666666666666666)
+const c_c5 = teng.fp32(0.4)
+const c_c7 = teng.fp32(0.2857142857142857)
+const c_c9 = teng.fp32(0.2222222222222222)
+
+def load_row_tile(dst, r, off, len, pad, one32) {
+    if fp32_x == 1 {
+        dst[:, ..len] = load x[r..+1, off..+len] on sdma[0]
+    } else {
+        buffer lo bf16[1, pad]
+        lo[:, ..len] = load x[r..+1, off..+len] on sdma[0]
+        dst[:] = teng.mul(lo, one32) on teng[0]
+    }
+}
+
+def store_row_tile(src, r, off, len, pad, one32) {
+    if fp32_out == 1 {
+        out[r..+1, off..+len] = store src[:, ..len] on sdma[1]
+    } else {
+        buffer lo bf16[1, pad]
+        lo[:] = teng.mul(src, one32) on teng[0]
+        out[r..+1, off..+len] = store lo[:, ..len] on sdma[1]
+    }
+}
+
+def sum_one_row(dst, src, pad) {
+    buffer parts fp32[2, 1]
+    parts[:] = teng.sum(fp32[2, pad / 2] of src) on teng[0]
+    dst[:] = teng.add(parts[..1, :], parts[1.., :]) on teng[0]
+}
+
+def sum_sq_one_row(dst, src, pad) {
+    buffer parts fp32[2, 1]
+    parts[:] = teng.sum_squares(fp32[2, pad / 2] of src) on teng[0]
+    dst[:] = teng.add(parts[..1, :], parts[1.., :]) on teng[0]
+}
+
+# Softplus: max(x, 0) + 2*z*(1 + z^2/3 + z^4/5 + z^6/7 + z^8/9).
+if mode == 0 {
+    for ri in 0..r_own {
+        let r = r_start + ri
+        for blk in 0..div_ceil(width, tile_w) {
+            let off = blk * tile_w
+            let len = min(tile_w, width - off)
+            let pad = div_ceil(len, 16) * 16
+            segment {
+                one32 = load unity32
+                z0 = load zero32
+                neg1 = load neg_one32
+                k2 = load two32
+                nlog2e = load neg_log2_e
+                k_c1 = load c_c1
+                k_c3 = load c_c3
+                k_c5 = load c_c5
+                k_c7 = load c_c7
+                k_c9 = load c_c9
+                exp2 = load exp2_table
+                buffer v fp32[1, pad]
+                buffer ax fp32[1, pad]
+                buffer u fp32[1, pad]
+                buffer z fp32[1, pad]
+                buffer z2 fp32[1, pad]
+                buffer poly fp32[1, pad]
+                load_row_tile(v, r, off, len, pad, one32)
+                ax[:] = teng.mul(v, neg1) on teng[0]
+                ax[:] = teng.max(v, ax) on teng[0]
+                u[:] = teng.exp2(exp2, ax, nlog2e) on teng[0]
+                z[:] = teng.add(u, k2) on teng[0]
+                z[:] = teng.div(u, z) on teng[0]
+                z2[:] = teng.mul(z, z) on teng[0]
+                poly[:] = teng.mul_add(z2, k_c9, k_c7) on teng[0]
+                poly[:] = teng.mul_add(poly, z2, k_c5) on teng[0]
+                poly[:] = teng.mul_add(poly, z2, k_c3) on teng[0]
+                poly[:] = teng.mul_add(poly, z2, k_c1) on teng[0]
+                v[:] = teng.max(v, z0) on teng[0]
+                v[:] = teng.mul_add(z, poly, v) on teng[0]
+                store_row_tile(v, r, off, len, pad, one32)
+            }
+        }
+    }
+}
+
+# SignedSqrt: sign(x) * sqrt(max(|x|, 1e-6)), exact 0 -> 0.
+if mode == 1 {
+    for ri in 0..r_own {
+        let r = r_start + ri
+        for blk in 0..div_ceil(width, tile_w) {
+            let off = blk * tile_w
+            let len = min(tile_w, width - off)
+            let pad = div_ceil(len, 16) * 16
+            segment {
+                one32 = load unity32
+                neg1 = load neg_one32
+                flr_w = load sqrt_floor_word
+                tiny_w = load tiny_word
+                let flr = fp32[1, 1] of flr_w
+                let tiny = fp32[1, 1] of tiny_w
+                buffer v fp32[1, pad]
+                buffer ax fp32[1, pad]
+                buffer denom fp32[1, pad]
+                buffer sgn fp32[1, pad]
+                buffer mag fp32[1, pad]
+                load_row_tile(v, r, off, len, pad, one32)
+                ax[:] = teng.mul(v, neg1) on teng[0]
+                ax[:] = teng.max(v, ax) on teng[0]
+                denom[:] = teng.max(ax, tiny) on teng[0]
+                sgn[:] = teng.div(v, denom) on teng[0]
+                mag[:] = teng.max(ax, flr) on teng[0]
+                mag[:] = teng.sqrt(mag) on teng[0]
+                v[:] = teng.mul(sgn, mag) on teng[0]
+                store_row_tile(v, r, off, len, pad, one32)
+            }
+        }
+    }
+}
+
+# UnitSum: x / sum(x), exact 0 when sum == 0.
+if mode == 2 {
+    let w_pad = div_ceil(width, 16) * 16
+    for ri in 0..r_own {
+        let r = r_start + ri
+        segment {
+            one32 = load unity32
+            neg1 = load neg_one32
+            tiny_w = load tiny_word
+            let tiny = fp32[1, 1] of tiny_w
+            buffer v fp32[1, w_pad]
+            buffer s fp32[1, 1]
+            buffer abs_s fp32[1, 1]
+            buffer flag fp32[1, 1]
+            buffer safe_s fp32[1, 1]
+            buffer inv fp32[1, 1]
+            load_row_tile(v, r, 0, width, w_pad, one32)
+            if width < w_pad {
+                tm = load tail_mask
+                v[:] = teng.mul(v, fp32[1, w_pad] of tm) on teng[0]
+            }
+            sum_one_row(s, v, w_pad)
+            abs_s[:] = teng.mul(s, neg1) on teng[0]
+            abs_s[:] = teng.max(s, abs_s) on teng[0]
+            flag[:] = teng.max(abs_s, tiny) on teng[0]
+            flag[:] = teng.div(abs_s, flag) on teng[0]
+            safe_s[:] = teng.sub(one32, flag) on teng[0]
+            safe_s[:] = teng.add(s, safe_s) on teng[0]
+            inv[:] = teng.div(flag, safe_s) on teng[0]
+            v[:] = teng.mul(v, inv) on teng[0]
+            store_row_tile(v, r, 0, width, w_pad, one32)
+        }
+    }
+}
+
+# Rms / RmsNorm for arbitrary width.
+if mode == 3 {
+    let w_pad = div_ceil(width, 16) * 16
+    for ri in 0..r_own {
+        let r = r_start + ri
+        segment {
+            one32 = load unity32
+            inv_w = load inv_width
+            eps_w = load param_word
+            let eps_v = fp32[1, 1] of eps_w
+            buffer v fp32[1, w_pad]
+            buffer ss fp32[1, 1]
+            load_row_tile(v, r, 0, width, w_pad, one32)
+            if width < w_pad {
+                tm = load tail_mask
+                v[:] = teng.mul(v, fp32[1, w_pad] of tm) on teng[0]
+            }
+            sum_sq_one_row(ss, v, w_pad)
+            ss[:] = teng.mul_add(ss, inv_w, eps_v) on teng[0]
+            ss[:] = teng.sqrt(ss) on teng[0]
+            ss[:] = teng.reciprocal(ss) on teng[0]
+            v[:] = teng.mul(v, ss) on teng[0]
+            if weighted == 1 {
+                buffer gv fp32[1, w_pad]
+                if fp32_w == 1 {
+                    gv[:, ..width] = load w[..width] on sdma[1]
+                } else {
+                    buffer glo bf16[1, w_pad]
+                    glo[:, ..width] = load w[..width] on sdma[1]
+                    gv[:] = teng.mul(glo, one32) on teng[0]
+                }
+                v[:] = teng.mul(v, gv) on teng[0]
+            }
+            store_row_tile(v, r, 0, width, w_pad, one32)
+        }
+    }
+}
+
+# Select::Take: out[r, p] = x[r, ids[r, p] - first] or 0.
+if mode == 4 {
+    let p_pad = div_ceil(picks, 8) * 8
+    let p_pad16 = div_ceil(picks, 16) * 16
+    for ri in 0..r_own {
+        let r = r_start + ri
+        segment {
+            one32 = load unity32
+            z0 = load zero32
+            step_f = load tile_step
+            buffer raw_ids s32[p_pad]
+            buffer id_f fp32[p_pad, 1]
+            buffer res fp32[1, p_pad16]
+            buffer off_v fp32[1, 1]
+            raw_ids[..picks] = load ids[r, ..picks] on sdma[0]
+            to_values_u32(id_f, raw_ids, p_pad)
+            for blk in 0..div_ceil(width, tile_w) {
+                let off = blk * tile_w
+                let len = min(tile_w, width - off)
+                let pad = div_ceil(len, 16) * 16
+                buffer xv fp32[1, pad]
+                buffer cols fp32[1, pad]
+                buffer mask fp32[1, pad]
+                buffer picked fp32[1, 1]
+                load_row_tile(xv, r, off, len, pad, one32)
+                if len < pad {
+                    tm = load tail_mask
+                    xv[:] = teng.mul(xv, fp32[1, pad] of tm) on teng[0]
+                }
+                ci = load col_idx
+                if blk == 0 {
+                    cols[:] = teng.mul(fp32[1, pad] of ci, one32) on teng[0]
+                    off_v[:] = teng.mul(z0, one32) on teng[0]
+                } else {
+                    off_v[:] = teng.add(off_v, step_f) on teng[0]
+                    cols[:] = teng.add(fp32[1, pad] of ci, off_v) on teng[0]
+                }
+                for p in 0..picks {
+                    mask[:] = teng.sub(cols, id_f[p..+1, :]) on teng[0]
+                    mask[:] = teng.mul(mask, mask) on teng[0]
+                    mask[:] = teng.sub(one32, mask) on teng[0]
+                    mask[:] = teng.max(mask, z0) on teng[0]
+                    mask[:] = teng.mul(mask, xv) on teng[0]
+                    sum_one_row(picked, mask, pad)
+                    if blk == 0 {
+                        res[:, p..+1] = teng.mul(picked, one32) on teng[0]
+                    } else {
+                        res[:, p..+1] = teng.add(res[:, p..+1], picked) on teng[0]
+                    }
+                }
+            }
+            if fp32_out == 1 {
+                out[r..+1, ..picks] = store res[:, ..picks] on sdma[1]
+            } else {
+                buffer lo bf16[1, p_pad16]
+                lo[:] = teng.mul(res, one32) on teng[0]
+                out[r..+1, ..picks] = store lo[:, ..picks] on sdma[1]
+            }
+        }
+    }
+}
+
+# Select::Gather fallback for small widths.
+if mode == 5 {
+    let w_pad = div_ceil(width, 16) * 16
+    for ri in 0..r_own {
+        let r = r_start + ri
+        segment {
+            one32 = load unity32
+            z0 = load zero32
+            buffer raw_id s32[8]
+            buffer id_f fp32[8, 1]
+            buffer acc fp32[1, w_pad]
+            buffer cur fp32[1, w_pad]
+            buffer tr_v fp32[1, 1]
+            buffer m fp32[1, 1]
+            raw_id[..1] = load ids[r..+1] on sdma[0]
+            to_values_u32(id_f, raw_id, 8)
+            for tr in 0..table_rows {
+                if fp32_x == 1 {
+                    cur[:, ..width] = load x[tr..+1, ..width] on sdma[0]
+                } else {
+                    buffer lo bf16[1, w_pad]
+                    lo[:, ..width] = load x[tr..+1, ..width] on sdma[0]
+                    cur[:] = teng.mul(lo, one32) on teng[0]
+                }
+                tv = load tr_idx
+                let tv2 = fp32[table_rows, 1] of tv
+                tr_v[:] = teng.mul(tv2[tr..+1, :], one32) on teng[0]
+                m[:] = teng.sub(tr_v, id_f[..1, :]) on teng[0]
+                m[:] = teng.mul(m, m) on teng[0]
+                m[:] = teng.sub(one32, m) on teng[0]
+                m[:] = teng.max(m, z0) on teng[0]
+                if tr == 0 {
+                    acc[:] = teng.mul(cur, m) on teng[0]
+                } else {
+                    acc[:] = teng.mul_add(cur, m, acc) on teng[0]
+                }
+            }
+            store_row_tile(acc, r, 0, width, w_pad, one32)
+        }
+    }
+}
+
+# Op::Cast: 0 = u32->float, 1 = float->u32, 2 = float->float.
+if mode == 6 {
+    for ri in 0..r_own {
+        let r = r_start + ri
+        for blk in 0..div_ceil(width, tile_w) {
+            let off = blk * tile_w
+            let len = min(tile_w, width - off)
+            let pad = div_ceil(len, 16) * 16
+            segment {
+                one32 = load unity32
+                if sub_op == 0 {
+                    buffer raw s32[pad]
+                    buffer fv fp32[pad, 1]
+                    raw[..len] = load x[r, off..+len] on sdma[0]
+                    to_values_u32(fv, raw, pad)
+                    store_row_tile(fp32[1, pad] of fv, r, off, len, pad, one32)
+                }
+                if sub_op == 1 {
+                    z0 = load zero32
+                    buffer fv fp32[1, pad]
+                    buffer iv s32[pad]
+                    load_row_tile(fv, r, off, len, pad, one32)
+                    fv[:] = teng.max(fv, z0) on teng[0]
+                    to_s32(iv, fp32[pad, 1] of fv, pad)
+                    out[r, off..+len] = store iv[..len] on sdma[1]
+                }
+                if sub_op == 2 {
+                    buffer fv fp32[1, pad]
+                    load_row_tile(fv, r, off, len, pad, one32)
+                    store_row_tile(fv, r, off, len, pad, one32)
+                }
+            }
+        }
+    }
+}
+
+# Single-stage elementwise fallback (breaks chains after Softplus/SignedSqrt).
+if mode == 7 {
+    for ri in 0..r_own {
+        let r = r_start + ri
+        for blk in 0..div_ceil(width, tile_w) {
+            let off = blk * tile_w
+            let len = min(tile_w, width - off)
+            let pad = div_ceil(len, 16) * 16
+            segment {
+                one32 = load unity32
+                buffer v fp32[1, pad]
+                load_row_tile(v, r, off, len, pad, one32)
+                if rhs_span > 0 {
+                    buffer rv fp32[1, pad]
+                    if rhs_span == 1 {
+                        if fp32_w == 1 {
+                            rv[:, ..len] = load w[r..+1, off..+len] on sdma[1]
+                        } else {
+                            buffer rlo bf16[1, pad]
+                            rlo[:, ..len] = load w[r..+1, off..+len] on sdma[1]
+                            rv[:] = teng.mul(rlo, one32) on teng[0]
+                        }
+                    }
+                    if rhs_span == 2 {
+                        if fp32_w == 1 {
+                            rv[:, ..len] = load w[off..+len] on sdma[1]
+                        } else {
+                            buffer rlo bf16[1, pad]
+                            rlo[:, ..len] = load w[off..+len] on sdma[1]
+                            rv[:] = teng.mul(rlo, one32) on teng[0]
+                        }
+                    }
+                    if rhs_span == 3 {
+                        buffer s1 fp32[1, 16]
+                        if fp32_w == 1 {
+                            s1[:, ..1] = load w[..1] on sdma[1]
+                        } else {
+                            buffer slo bf16[1, 16]
+                            slo[:, ..1] = load w[..1] on sdma[1]
+                            s1[:] = teng.mul(slo, one32) on teng[0]
+                        }
+                        rv[:] = teng.mul(s1[:, ..1], one32) on teng[0]
+                    }
+                    if sub_op == 0 {
+                        v[:] = teng.add(v, rv) on teng[0]
+                    }
+                    if sub_op == 1 {
+                        v[:] = teng.mul(v, rv) on teng[0]
+                    }
+                }
+                if sub_op == 2 {
+                    kw = load param_word
+                    v[:] = teng.mul(v, fp32[1, 1] of kw) on teng[0]
+                }
+                if sub_op == 3 {
+                    kw = load param_word
+                    v[:] = teng.add(v, fp32[1, 1] of kw) on teng[0]
+                }
+                if sub_op == 4 {
+                    kw = load param_word
+                    v[:] = teng.min(v, fp32[1, 1] of kw) on teng[0]
+                }
+                if sub_op == 5 {
+                    kw = load param_word
+                    v[:] = teng.max(v, fp32[1, 1] of kw) on teng[0]
+                }
+                if sub_op == 6 {
+                    exp2 = load exp2_table
+                    nlog2e = load neg_log2_e
+                    buffer t fp32[1, pad]
+                    t[:] = teng.exp2(exp2, v, nlog2e) on teng[0]
+                    t[:] = teng.add(t, one32) on teng[0]
+                    v[:] = teng.reciprocal(t) on teng[0]
+                }
+                if sub_op == 7 {
+                    exp2 = load exp2_table
+                    nlog2e = load neg_log2_e
+                    buffer t fp32[1, pad]
+                    t[:] = teng.exp2(exp2, v, nlog2e) on teng[0]
+                    t[:] = teng.add(t, one32) on teng[0]
+                    v[:] = teng.div(v, t) on teng[0]
+                }
+                if sub_op == 8 {
+                    exp2 = load exp2_table
+                    l2e = load log2_e
+                    v[:] = teng.exp2(exp2, v, l2e) on teng[0]
+                }
+                if sub_op == 9 {
+                    z0 = load zero32
+                    v[:] = teng.max(v, z0) on teng[0]
+                }
+                store_row_tile(v, r, off, len, pad, one32)
+            }
+        }
+    }
+}
+
+# Mode 8: causal mask setting columns > pos[r / (rows / table_rows)] to param_word.
+if mode == 8 {
+    let tiles = div_ceil(width, tile_w)
+    let per_id = rows / table_rows
+    let id_pad = div_ceil(table_rows, 8) * 8
+    segment {
+        keep buffer all_pos fp32[id_pad, 1]
+        buffer raw s32[id_pad]
+        raw[..table_rows] = load ids[..table_rows] on sdma[0]
+        for i in table_rows..id_pad {
+            raw[i..+1] = load ids[..1] on sdma[0]
+        }
+        to_values_u32(all_pos, raw, id_pad)
+    }
+    for ri in 0..r_own {
+        let r = r_start + ri
+        let id_i = r / per_id
+        for tb in 0..tiles {
+            let off = tb * tile_w
+            let len = min(tile_w, width - off)
+            let pad = div_ceil(len, 16) * 16
+            segment {
+                one32 = load unity32
+                z0 = load zero32
+                kw = load param_word
+                tstep = load tile_step
+                cidx = load col_idx
+                let base_c = fp32[1, tile_w] of cidx
+                buffer v fp32[1, pad]
+                buffer col fp32[1, pad]
+                buffer ok fp32[1, pad]
+                buffer bad fp32[1, pad]
+                buffer p1 fp32[1, 8]
+                load_row_tile(v, r, off, len, pad, one32)
+                col[:] = teng.mul(base_c[:, ..pad], one32) on teng[0]
+                for ti in 0..tb {
+                    col[:] = teng.add(col, tstep) on teng[0]
+                }
+                p1[:] = teng.add(all_pos[id_i..+1, :], one32) on teng[0]
+                ok[:] = teng.sub(p1[:, ..1], col) on teng[0]
+                ok[:] = teng.max(ok, z0) on teng[0]
+                ok[:] = teng.min(ok, one32) on teng[0]
+                bad[:] = teng.sub(one32, ok) on teng[0]
+                v[:] = teng.mul(v, ok) on teng[0]
+                v[:] = teng.mul_add(bad, fp32[1, 1] of kw, v) on teng[0]
+                store_row_tile(v, r, off, len, pad, one32)
+            }
+        }
+    }
+}
+
+# Center: x - mean(x).
+if mode == 9 {
+    let w_pad = div_ceil(width, 16) * 16
+    for ri in 0..r_own {
+        let r = r_start + ri
+        segment {
+            one32 = load unity32
+            inv_w = load inv_width
+            buffer v fp32[1, w_pad]
+            buffer s fp32[1, 1]
+            load_row_tile(v, r, 0, width, w_pad, one32)
+            if width < w_pad {
+                tm = load tail_mask
+                v[:] = teng.mul(v, fp32[1, w_pad] of tm) on teng[0]
+            }
+            sum_one_row(s, v, w_pad)
+            s[:] = teng.mul(s, inv_w) on teng[0]
+            v[:] = teng.sub(v, s) on teng[0]
+            store_row_tile(v, r, 0, width, w_pad, one32)
+        }
+    }
+}

@@ -2,8 +2,10 @@
 
 use tessera_attention as _;
 use tessera_ax8860_attention as _;
+use tessera_ax8860_delta as _;
 use tessera_ax8860_linear as _;
 use tessera_ax8860_rows as _;
+use tessera_ax8860_sparse as _;
 use tessera_cpu as _;
 use tessera_cuda_attention as _;
 use tessera_cuda_conv as _;

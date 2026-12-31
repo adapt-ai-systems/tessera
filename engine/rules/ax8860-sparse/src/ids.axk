@@ -1,0 +1,95 @@
+# Shared integer conversion and integer arithmetic helpers for AX8860P kernels.
+const one_scale = conv.scale(1.0)
+const running = conv.running_sum(128)
+const one_value = teng.value(1.0)
+const minus_one = teng.fp32(-1.0)
+const plus_127 = teng.fp32(127.0)
+const byte_1 = teng.fp32(256.0)
+const byte_2 = teng.fp32(65536.0)
+const byte_3 = teng.fp32(16777216.0)
+const whole = teng.fp32(12582912.0)
+const middle = teng.fp32(-32767.5)
+const down_16 = teng.fp32(1.0 / 65536)
+const up_16 = teng.fp32(-65536.0)
+
+def count_steps(steps) {
+    scale = load one_scale
+    sums = load running
+    v = load one_value
+    buffer ones bf16[1, 128]
+    ones[:] = teng.mul(v, v) on teng[0]
+    steps[:] = conv.bf16(ones, sums, scale) on conv[0]
+}
+
+def look_up(out, table, codes) {
+    out[:] = teng.lookup(table, codes) on teng[0]
+}
+
+def join(list, halves) {
+    list[:] = dau.pack(halves[:, ..1])
+}
+
+def to_digits(digits, ids, count) {
+    low = load minus_one
+    high = load plus_127
+    buffer steps bf16[1, 128]
+    buffer table bf16[2, 128]
+    count_steps(steps)
+    table[0, :] = teng.add(steps, low) on teng[0]
+    table[1, :] = teng.add(steps, high) on teng[0]
+    look_up(fp4[16 * count] of digits, u8[512] of table, u8[4 * count] of ids)
+}
+
+# Converts s32 ids < 2^24 to fp32 values.
+def to_values(values, ids, count) {
+    buffer digits bf16[count, 4]
+    to_digits(digits, ids, count)
+    f1 = load byte_1
+    f2 = load byte_2
+    values[:] = teng.mul_add(digits[:, 1..2], f1, digits[:, ..1]) on teng[0]
+    values[:] = teng.mul_add(digits[:, 2..3], f2, values) on teng[0]
+}
+
+# Converts u32 ids to fp32, preserving large values like u32::MAX as >= 2^24.
+def to_values_u32(values, ids, count) {
+    buffer digits bf16[count, 4]
+    to_digits(digits, ids, count)
+    f1 = load byte_1
+    f2 = load byte_2
+    f3 = load byte_3
+    values[:] = teng.mul_add(digits[:, 1..2], f1, digits[:, ..1]) on teng[0]
+    values[:] = teng.mul_add(digits[:, 2..3], f2, values) on teng[0]
+    values[:] = teng.mul_add(digits[:, 3..4], f3, values) on teng[0]
+}
+
+# Converts `count` (multiple of 8) non-negative integer fp32 values < 2^23 to s32.
+def to_s32(list, number, count) {
+    base = load whole
+    center = load middle
+    down = load down_16
+    up = load up_16
+    buffer high fp32[count, 1]
+    buffer low fp32[count, 1]
+    buffer parts fp32[count, 2]
+    high[:] = teng.add(number, center) on teng[0]
+    parts[:, 1..2] = teng.mul_add(high, down, base) on teng[0]
+    high[:] = teng.sub(parts[:, 1..2], base) on teng[0]
+    low[:] = teng.mul_add(high, up, number) on teng[0]
+    parts[:, ..1] = teng.add(low, base) on teng[0]
+    join(bf16[2 * count] of list, bf16[2 * count, 2] of parts)
+}
+
+def eq_flag(dst, a, b, one32, zero) {
+    buffer tmp fp32[1, 8]
+    tmp[:] = teng.sub(a, b) on teng[0]
+    tmp[:] = teng.mul(tmp, tmp) on teng[0]
+    tmp[:] = teng.sub(one32, tmp) on teng[0]
+    dst[:] = teng.max(tmp, zero) on teng[0]
+}
+
+def lt_flag(dst, a, b, one32, zero) {
+    buffer tmp fp32[1, 8]
+    tmp[:] = teng.sub(b, a) on teng[0]
+    tmp[:] = teng.max(tmp, zero) on teng[0]
+    dst[:] = teng.min(tmp, one32) on teng[0]
+}

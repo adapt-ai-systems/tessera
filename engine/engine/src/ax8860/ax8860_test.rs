@@ -90,4 +90,8 @@ fn ax_multimodel_dispatch() {
             assert_eq!(multi, vec![105, 26]);
         }
     }
+    let mut knobs = Knobs::default();
+    assert_eq!(c2c_channels(&knobs), 2);
+    knobs.parse("ax8860_cluster:c2c_channels=1").unwrap();
+    assert_eq!(c2c_channels(&knobs), 1);
 }

@@ -14,7 +14,7 @@ use tessera_engine_hooks::lanes::Lanes;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{Allowed, Edit, Error, Head, Hooks, Row};
 use tessera_engine_settings::{Pick, Settings};
-use tessera_lower::{Plan, Slot, Weight};
+use tessera_lower::{Knobs, Plan, Slot, Weight};
 use tessera_run::{GpuError, Profile, Run, SampleRow};
 
 #[cfg(test)]
@@ -33,6 +33,7 @@ pub struct AxConfig {
     pub max_batch: usize,
     pub max_seq: usize,
     pub max_layers: Option<usize>,
+    pub c2c_channels: u8,
     pub mtp: bool,
     pub profile: bool,
 }
@@ -67,36 +68,22 @@ pub fn default_max_batch(model_dir: &Path) -> Result<usize, String> {
     Ok(AxArch::detect(model_dir)?.spec().default_max_batch)
 }
 
-/// Reads an optional AX8860 worker binary override from env.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "TESSERA_AX8860_WORKER overrides the device worker binary path"
-)]
-fn env_worker() -> Option<String> {
-    std::env::var("TESSERA_AX8860_WORKER")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+tessera_lower::knob_table! {
+    kernel "ax8860_cluster" as AxClusterKnobs;
+    c2c_channels = 2, knob 1..=2;
 }
 
-/// Reads the NeuLink C2C channel count override from env.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "TESSERA_AX8860_C2C_CHANNELS tunes C2C link channels"
-)]
-fn env_c2c_channels() -> u8 {
-    std::env::var("TESSERA_AX8860_C2C_CHANNELS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u8>().ok())
-        .unwrap_or(2)
-        .clamp(1, 2)
+/// Reads the C2C channel count from standard `Knobs`.
+pub fn c2c_channels(knobs: &Knobs) -> u8 {
+    let scoped = knobs.for_plan(None, "ax8860p");
+    AxClusterKnobs::of(&scoped).c2c_channels().clamp(1, 2) as u8
 }
 
 /// Auto-detects the architecture and resolves its worker binary.
 pub(crate) fn resolve_arch(cfg: &AxConfig) -> Result<(AxArch, AxModelSpec, String), String> {
     let arch = AxArch::detect(&cfg.model_dir)?;
     let spec = arch.spec();
-    let worker = env_worker().unwrap_or_else(|| spec.default_worker.to_string());
+    let worker = spec.worker_path();
     Ok((arch, spec, worker))
 }
 
@@ -165,7 +152,7 @@ impl BridgeRunner {
                 args.push("--max-batch".into());
                 args.push(max_batch.to_string());
                 args.push("--c2c-channels".into());
-                args.push(env_c2c_channels().to_string());
+                args.push(cfg.c2c_channels.clamp(1, 2).to_string());
                 if cfg.mtp {
                     args.push("--mtp".into());
                 }

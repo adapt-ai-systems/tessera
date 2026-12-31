@@ -35,5 +35,9 @@ fn detect_ax8860_arches() {
     assert_eq!(AxArch::detect(&tmp).unwrap(), AxArch::Qwen4);
     fs::write(tmp.join("config.json"), r#"{"model_type":"glm_moe_dsa"}"#).unwrap();
     assert_eq!(AxArch::detect(&tmp).unwrap(), AxArch::Glm53);
+    assert_eq!(
+        crate::arch::discover_worker("nonexistent_worker_bin"),
+        "nonexistent_worker_bin"
+    );
     let _ = fs::remove_dir_all(&tmp);
 }

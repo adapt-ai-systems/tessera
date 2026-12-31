@@ -1,7 +1,7 @@
 //! AX8860P model architecture detection and per-architecture defaults.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const GIB: u64 = 1u64 << 30;
 
@@ -25,6 +25,32 @@ pub struct AxModelSpec {
     pub default_eos_token_id: u32,
 }
 
+impl AxModelSpec {
+    /// Discovers the worker binary in standard locations.
+    pub fn worker_path(&self) -> String {
+        discover_worker(self.default_worker)
+    }
+}
+
+/// Discovers a worker executable in standard locations.
+pub(crate) fn discover_worker(name: &str) -> String {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(name);
+        if sibling.is_file() {
+            return sibling.to_string_lossy().into_owned();
+        }
+    }
+    for dir in ["/usr/local/bin", "/usr/bin"] {
+        let candidate = PathBuf::from(dir).join(name);
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    name.to_string()
+}
+
 impl AxArch {
     /// Returns static hardware and serving defaults for `self`.
     pub const fn spec(self) -> AxModelSpec {
@@ -32,7 +58,7 @@ impl AxArch {
             Self::Qwen4 => AxModelSpec {
                 arch: Self::Qwen4,
                 name: "qwen4",
-                default_worker: "/tmp/ax8860_qwen4_worker",
+                default_worker: "ax8860_qwen4_worker",
                 world_size: 1,
                 cluster_mem_bytes: 120 * GIB,
                 default_max_batch: 1,
@@ -41,7 +67,7 @@ impl AxArch {
             Self::DeepSeekV41 => AxModelSpec {
                 arch: Self::DeepSeekV41,
                 name: "deepseek_v41",
-                default_worker: "/tmp/ax8860_ds41_worker",
+                default_worker: "ax8860_ds41_worker",
                 world_size: 4,
                 cluster_mem_bytes: 480 * GIB,
                 default_max_batch: 8,
@@ -50,7 +76,7 @@ impl AxArch {
             Self::Glm53 => AxModelSpec {
                 arch: Self::Glm53,
                 name: "glm53",
-                default_worker: "/tmp/ax8860_glm53",
+                default_worker: "ax8860_glm53",
                 world_size: 4,
                 cluster_mem_bytes: 480 * GIB,
                 default_max_batch: 1,

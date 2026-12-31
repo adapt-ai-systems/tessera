@@ -7,7 +7,9 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 use tessera_bundle::ChatConfig;
-use tessera_engine::ax8860::{AxBatch, AxConfig, AxEngine, AxParked, default_max_batch};
+use tessera_engine::ax8860::{
+    AxBatch, AxConfig, AxEngine, AxParked, c2c_channels, default_max_batch,
+};
 use tessera_engine::note;
 use tessera_engine::turns::Turn;
 use tessera_engine::{Fair, Settings};
@@ -34,6 +36,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         max_batch: o.slots.clamp(1, cap.max(1)),
         max_seq: o.max_model_len.max(64),
         max_layers: o.layers,
+        c2c_channels: c2c_channels(&o.knobs()),
         mtp: load.given("--mtp").is_some(),
         profile: settings.profile.is_some(),
     };

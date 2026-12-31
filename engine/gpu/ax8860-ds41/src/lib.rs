@@ -42,6 +42,7 @@ mod ops;
 #[cfg(test)]
 mod sim_test;
 pub mod tok;
+pub mod tune;
 #[cfg_attr(not(feature = "ax8860"), allow(dead_code))]
 pub mod turbo_doorbell;
 #[cfg_attr(not(feature = "ax8860"), allow(dead_code))]

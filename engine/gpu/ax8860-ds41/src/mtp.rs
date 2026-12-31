@@ -5,43 +5,6 @@ use crate::nvfp4_st::StDir;
 /// Slice width along `moe_inter_dim` (`2304 = 18 * 128`).
 pub(crate) const TP4_EXP_SLICE: usize = 128;
 
-/// Returns `(exp_lo, exp_hi)` TP=4 slice counts for a batch tier.
-pub fn tier_exp_slices(batch: usize) -> (usize, usize) {
-    match batch {
-        1 => (32, 36),
-        2 => (48, 64),
-        4 => (64, 116),
-        8 => (128, 192),
-        16 => (128, 288),
-        _ => (64, 128),
-    }
-}
-
-/// Returns OCM program budget in KiB for a batch tier.
-pub(crate) fn tier_prog_kb(batch: usize) -> usize {
-    match batch {
-        16 => 2624,
-        8 => 2304,
-        _ => 1920,
-    }
-}
-
-/// Returns `exp_joined` parameter for `split_experts_nvfp4`.
-pub(crate) fn tier_exp_joined(_batch: usize) -> usize {
-    40
-}
-
-#[cfg(feature = "ax8860")]
-pub(crate) fn tier_def_strings(b: usize, elo: usize, ehi: usize) -> [String; 5] {
-    [
-        format!("batch={b}"),
-        format!("exp_lo={elo}"),
-        format!("exp_hi={ehi}"),
-        format!("prog_kb={}", tier_prog_kb(b)),
-        format!("exp_joined={}", tier_exp_joined(b)),
-    ]
-}
-
 #[cfg(feature = "ax8860")]
 pub(crate) fn batch_tiers(max_batch: usize, mtp: bool) -> Vec<usize> {
     use super::doorbell::{

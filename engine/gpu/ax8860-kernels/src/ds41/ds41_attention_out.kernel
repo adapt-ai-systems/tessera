@@ -12,6 +12,7 @@ param groups = 2 in 1..=1024
 param rank_of_group = 1024 in 128..=8192 step 128
 param outputs = 5120 in 256..=1048576 step 256
 param early = 4 in 0..=1024
+param a_buffers = 2 in 1..=4
 param rounds = 2 in 0..=8
 param rank = 0 in 0..=(1 << rounds) - 1
 param channels = 2 in 1..=2
@@ -64,7 +65,7 @@ segment {
     c = load cosines on sdma[1]
     s = load sines on sdma[1]
     z = load x[:, first_group * group_inputs..+core_groups * group_inputs] on sdma[0]
-    let abufs = min(2, own_a)
+    let abufs = min(a_buffers, own_a)
     buffer a_w[abufs] fp8[128, group_inputs]
     buffer a_s[abufs] u8[group_inputs / 16, 128]
     keep buffer b_w[own_b] fp8[128, middles]

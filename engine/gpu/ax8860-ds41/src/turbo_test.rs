@@ -301,8 +301,8 @@ fn sim_turbo_c2c() {
             let m = parsed_plain.module(&defs).expect("compile plain B=1");
             assert!(write_axmodel(&m).is_ok());
         }
-        let ppkb = format!("prog_kb={}", crate::mtp::tier_prog_kb(b));
-        let pej = format!("exp_joined={}", crate::mtp::tier_exp_joined(b));
+        let ppkb = format!("prog_kb={}", crate::tune::tier_prog_kb(b));
+        let pej = format!("exp_joined={}", crate::tune::tier_exp_joined(b));
         let defs_c2c = [
             "n_cores=4",
             pb.as_str(),
@@ -702,45 +702,14 @@ fn sim_hyper_step() {
 
 #[test]
 fn compile_c2c_tiers() {
-    let parsed = parse_resident(tessera_ax8860_kernels::DS41_TURBO_C2C).unwrap();
+    let tune = crate::tune::Ds41Tune::default();
     for b in [1usize, 2, 4, 6, 8, 16] {
-        let (elo, ehi) = crate::turbo_doorbell::tier_exp_slices(b);
-        let pkb = crate::mtp::tier_prog_kb(b);
-        let ej = crate::mtp::tier_exp_joined(b);
-        let pb = format!("batch={b}");
-        let slo = format!("exp_lo={elo}");
-        let shi = format!("exp_hi={ehi}");
-        let spkb = format!("prog_kb={pkb}");
-        let sej = format!("exp_joined={ej}");
-        let defs = [
-            "n_cores=4",
-            pb.as_str(),
-            slo.as_str(),
-            shi.as_str(),
-            spkb.as_str(),
-            sej.as_str(),
-            "rounds=2",
-            "rank=0",
-            "channels=2",
-            "compressed=0",
-        ];
-        let m = parsed
-            .module(&defs)
+        let (uniq, total) = tune
+            .compile_c2c_check(b)
             .unwrap_or_else(|e| panic!("B={b}: {e}"));
-        let c0 = &m.cores[0];
-        let mut addrs: Vec<u32> = c0
-            .code
-            .iter()
-            .filter_map(|c| c.ocm.first().copied())
-            .collect();
-        let total_codes = addrs.len();
-        addrs.sort_unstable();
-        addrs.dedup();
         assert_eq!(
-            addrs.len(),
-            total_codes,
-            "B={b} spilled OCM microcode: {}/{total_codes} unique",
-            addrs.len()
+            uniq, total,
+            "B={b} spilled OCM microcode: {uniq}/{total} unique"
         );
     }
 }

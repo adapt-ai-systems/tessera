@@ -4,6 +4,9 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use tessera_ax8860_ds41::tune::{
+    Ds41Tune, TierTune, tier_exp_slices, tier_prog_kb, valid_exp_joined,
+};
 use tessera_ax8860_ds41::turbo_host::{Ds41TurboCluster, TurboHostCfg};
 use tessera_ax8860_ds41::turbo_proto::COMM_C2C;
 use tessera_engine_batch::{Host, ends};
@@ -14,7 +17,7 @@ use tessera_engine_hooks::lanes::Lanes;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{Allowed, Edit, Error, Head, Hooks, Row};
 use tessera_engine_settings::{Pick, Settings};
-use tessera_lower::{Plan, Slot, Weight};
+use tessera_lower::{Knobs, Plan, Slot, Weight};
 use tessera_run::{GpuError, Profile, Run, SampleRow};
 
 /// Default on-chip worker path for AXCL userworker launch.
@@ -73,6 +76,75 @@ impl AxIdle {
     }
 }
 
+tessera_lower::knob_table! {
+    kernel "ax8860_ds41" as AxDs41Knobs;
+    c2c_channels = 2, knob 1..=2;
+    up_buffers = 3, knob 1..=8;
+    down_buffers = 3, knob 1..=8;
+    pipe_buffers = 4, knob 1..=8;
+    attn_out_early = 4, knob 0..=10;
+    attn_out_abufs = 2, knob 1..=4;
+    attn_short_window = 256, knob 0..=512;
+    attn_split_cores = 1, knob 0..=1;
+    exp_lo = 0, knob 0..=1024;
+    exp_hi = 0, knob 0..=1024;
+    exp_joined = 40, knob 1..=40;
+    prog_kb = 0, knob 0..=4096;
+    prefill_chunk_rows = 0, knob 0..=65536;
+    resident_refresh_secs = 20, knob 1..=55;
+    engram_ram_margin_gib = 16, knob 1..=256;
+}
+
+/// Resolves AX8860P DS4.1 runtime and kernel-compile knobs.
+pub fn ax_tune(knobs: &Knobs) -> Ds41Tune {
+    let g = AxDs41Knobs::of(knobs);
+    let mut tiers = Vec::with_capacity(6);
+    for b in [1usize, 2, 4, 6, 8, 16] {
+        let scoped = knobs.for_plan(Some(b as u64), "ax8860");
+        let tk = AxDs41Knobs::of(&scoped);
+        let (def_lo, def_hi) = tier_exp_slices(b);
+        let raw_lo = tk.exp_lo();
+        let raw_hi = tk.exp_hi();
+        let raw_pkb = tk.prog_kb();
+        let lo = if raw_lo > 0 { raw_lo } else { def_lo };
+        let hi = if raw_hi > 0 { raw_hi } else { def_hi }.max(lo);
+        let pkb = if raw_pkb > 0 {
+            raw_pkb
+        } else {
+            tier_prog_kb(b)
+        };
+        tiers.push(TierTune {
+            batch: b as u16,
+            exp_lo: (lo.next_multiple_of(4)) as u16,
+            exp_hi: (hi.next_multiple_of(4)) as u16,
+            exp_joined: valid_exp_joined(tk.exp_joined()) as u16,
+            prog_kb: pkb.clamp(512, 4096) as u16,
+        });
+    }
+    let short_raw = g.attn_short_window();
+    let attn_short_window = if short_raw == 0 {
+        0
+    } else if short_raw <= 256 {
+        256
+    } else {
+        512
+    };
+    Ds41Tune {
+        c2c_channels: g.c2c_channels().clamp(1, 2) as u8,
+        up_buffers: g.up_buffers().clamp(1, 8) as u8,
+        down_buffers: g.down_buffers().clamp(1, 8) as u8,
+        pipe_buffers: g.pipe_buffers().clamp(1, 8) as u8,
+        attn_out_early: g.attn_out_early().min(10) as u8,
+        attn_out_abufs: g.attn_out_abufs().clamp(1, 4) as u8,
+        attn_short_window,
+        attn_split_cores: g.attn_split_cores().min(1) as u8,
+        prefill_chunk_rows: g.prefill_chunk_rows() as u32,
+        resident_refresh_secs: g.resident_refresh_secs().clamp(1, 55) as u16,
+        engram_ram_margin_gib: g.engram_ram_margin_gib().clamp(1, 256) as u16,
+        tiers,
+    }
+}
+
 /// Configuration for opening an AX8860P serving engine.
 #[derive(Clone, Debug)]
 pub struct AxConfig {
@@ -85,6 +157,7 @@ pub struct AxConfig {
     pub mtp: bool,
     pub mtp_steps: usize,
     pub profile: bool,
+    pub tune: Ds41Tune,
 }
 
 /// Resolves the on-chip AX8860P worker executable path.
@@ -140,6 +213,7 @@ pub struct AxEngine {
     eos_id: u32,
     max_batch: usize,
     max_seq: usize,
+    prefill_chunk_rows: usize,
     mtp: bool,
     spec_buf: Vec<VecDeque<(u32, usize, u32)>>,
 }
@@ -176,6 +250,7 @@ impl AxEngine {
             mtp_steps: cfg.mtp_steps,
             worker_threads: 12,
             cache_dir: String::from("/tmp/tessera-ds41-cache"),
+            tune: cfg.tune.clone(),
         };
         let cluster = Ds41TurboCluster::start(&host_cfg).map_err(ax_err)?;
         let n_layers = cluster.n_layers();
@@ -200,6 +275,7 @@ impl AxEngine {
             eos_id,
             max_batch,
             max_seq,
+            prefill_chunk_rows: cfg.tune.prefill_chunk_rows as usize,
             mtp,
             spec_buf,
         })
@@ -549,7 +625,13 @@ impl Host for AxEngine {
 
     fn chunk_at(&self, asked: Option<usize>, _decoding: usize) -> usize {
         asked
-            .unwrap_or_else(|| self.max_batch.saturating_mul(128))
+            .unwrap_or_else(|| {
+                if self.prefill_chunk_rows > 0 {
+                    self.prefill_chunk_rows
+                } else {
+                    self.max_batch.saturating_mul(128)
+                }
+            })
             .max(1)
     }
     fn prefill_rows(&self, _decoding: usize) -> Option<usize> {

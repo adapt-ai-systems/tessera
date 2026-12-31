@@ -6,7 +6,9 @@ use super::{Load, phase};
 use std::time::Instant;
 use tessera_engine::note;
 use tessera_engine::turns::Turn;
-use tessera_engine::{AxBatch, AxConfig, AxEngine, AxParked, Fair, Settings, resolve_ax_worker};
+use tessera_engine::{
+    AxBatch, AxConfig, AxEngine, AxParked, Fair, Settings, ax_tune, resolve_ax_worker,
+};
 use tessera_tasks::{Generate, Steer};
 
 /// Built-in DeepSeek-V4.1 Jinja template when checkpoint omits one.
@@ -84,16 +86,18 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         None => (false, 2),
     };
     let worker_env = tessera_frontend_settings::ax8860_worker();
+    let tune = ax_tune(&o.knobs());
     let ax_cfg = AxConfig {
         model_dir: o.model.clone(),
         worker_bin: resolve_ax_worker(worker_env.as_deref()),
         max_batch,
         max_seq: o.max_model_len.max(64),
         max_layers: o.config.layer_limit(),
-        c2c_channels: tessera_frontend_settings::ax8860_c2c_channels(),
+        c2c_channels: tune.c2c_channels,
         mtp,
         mtp_steps,
         profile: settings.profile.is_some(),
+        tune,
     };
     let seat = load.seat();
     let mut engine = enter_ax(&seat, &ax_cfg, o)?;

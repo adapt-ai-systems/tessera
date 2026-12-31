@@ -475,8 +475,8 @@ impl StDir {
             .is_some_and(|r| r.weight.is_some())
     }
 
-    /// Preloads Engram tables (full or scale-only) within available RAM.
-    pub fn start_engram_preload(st: &Arc<Self>, layer_ids: &[usize]) {
+    /// Preloads Engram tables into host RAM if `MemAvailable` permits.
+    pub fn start_engram_preload(st: &Arc<Self>, layer_ids: &[usize], margin_gib: u64) {
         let mut cands = Vec::new();
         for &lid in layer_ids {
             let wk = format!("layers.{lid}.engram.embed.weight");
@@ -495,7 +495,7 @@ impl StDir {
             .iter()
             .map(|(_, wm, sm)| wm.len.saturating_add(sm.len))
             .sum();
-        let margin = 16u64 << 30;
+        let margin = margin_gib.max(1) << 30;
         if avail < total.saturating_add(margin) {
             eprintln!(
                 "[engram-ram] skipping preload ({:.2} GiB needed, {:.2} GiB avail)",

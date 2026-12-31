@@ -11,6 +11,7 @@ use super::mtp::{
     pack_layer_experts_parallel, tp4_total_slices,
 };
 use super::ops::{NgramHasher, build_token_map};
+use super::tune::Ds41Tune;
 use super::turbo_proto::{
     COMM_C2C, CpuLayer, MSG_C2C_HELLO, MSG_ERROR, MSG_MTP_VERIFY_REQ, MSG_PARK_RESIDENT, MSG_READY,
     MSG_SHUTDOWN, MSG_STEP_BATCH_RESP, MSG_WEIGHTS_DONE, OP_ALLREDUCE_BF16, OP_BARRIER, PhyLayer,
@@ -27,9 +28,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-/// Refresh resident NPU tasks before the kernel watchdog (~60s).
-const RESIDENT_REFRESH: Duration = Duration::from_secs(20);
 
 /// Configuration for the 4-chip MaixBlade host HDMA + on-chip worker cluster.
 pub struct TurboHostCfg {
@@ -50,6 +48,7 @@ pub struct TurboHostCfg {
     pub mtp_steps: usize,
     pub worker_threads: usize,
     pub cache_dir: String,
+    pub tune: Ds41Tune,
 }
 
 struct RankHandle {
@@ -68,6 +67,7 @@ pub struct Ds41TurboCluster {
     hashers: Vec<Option<NgramHasher>>,
     dspark_heads: Option<DsparkHeads>,
     mtp_steps: usize,
+    refresh_after: Duration,
     resident_since: Option<Instant>,
     ranks: Vec<RankHandle>,
     _rt: Arc<AxclRuntime>,
@@ -103,7 +103,11 @@ impl Ds41TurboCluster {
             .copied()
             .filter(|&l| l < cfg.n_layers)
             .collect();
-        StDir::start_engram_preload(&st, &active_engram);
+        StDir::start_engram_preload(
+            &st,
+            &active_engram,
+            u64::from(hcfg.tune.engram_ram_margin_gib),
+        );
         let has_mtp = st.has("mtp.0.main_proj.weight") && st.has("mtp.2.markov_head.embed.weight");
         let use_mtp = hcfg.mtp && has_mtp && cfg.n_layers >= 40;
         let max_batch = hcfg.max_batch.clamp(1, DS41_B16_BATCH);
@@ -156,6 +160,7 @@ impl Ds41TurboCluster {
             debug_layer0: hcfg.debug_layer0,
             profile: hcfg.profile,
             mtp: use_mtp,
+            tune: hcfg.tune.clone(),
         }));
 
         let mut threads = Vec::with_capacity(4);
@@ -248,6 +253,9 @@ impl Ds41TurboCluster {
             hashers,
             dspark_heads,
             mtp_steps,
+            refresh_after: Duration::from_secs(u64::from(
+                hcfg.tune.resident_refresh_secs.clamp(1, 55),
+            )),
             resident_since: Some(Instant::now()),
             ranks,
         };
@@ -302,7 +310,7 @@ impl Ds41TurboCluster {
     ) -> Result<Vec<u32>, String> {
         if self
             .resident_since
-            .is_some_and(|t| t.elapsed() >= RESIDENT_REFRESH)
+            .is_some_and(|t| t.elapsed() >= self.refresh_after)
         {
             self.park_resident()?;
         }
@@ -482,7 +490,7 @@ impl Ds41TurboCluster {
     ) -> Result<(Vec<u32>, usize, u32), String> {
         if self
             .resident_since
-            .is_some_and(|t| t.elapsed() >= RESIDENT_REFRESH)
+            .is_some_and(|t| t.elapsed() >= self.refresh_after)
         {
             self.park_resident()?;
         }

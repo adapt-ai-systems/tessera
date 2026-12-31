@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tessera_ax8860_ds41::http_srv::serve_openai;
 use tessera_ax8860_ds41::tok::HfBpe;
+use tessera_ax8860_ds41::tune::Ds41Tune;
 use tessera_ax8860_ds41::turbo_host::{Ds41TurboCluster, TurboHostCfg};
 use tessera_ax8860_ds41::turbo_proto::{COMM_C2C, COMM_HOST_INPROC};
 
@@ -28,6 +29,7 @@ fn run() -> Result<(), String> {
         mtp_steps: 3,
         worker_threads: 12,
         cache_dir: String::from("/tmp/tessera-ds41-cache"),
+        tune: Ds41Tune::default(),
     };
     let mut tokens: Vec<u32> = vec![0];
     let mut prompt_text: Option<String> = None;

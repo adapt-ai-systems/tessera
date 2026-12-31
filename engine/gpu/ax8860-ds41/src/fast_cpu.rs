@@ -606,7 +606,7 @@ pub(crate) fn open_turbo_doorbell(
     use super::turbo_proto::{COMM_C2C, MSG_C2C_TABLE, Reader, decode_c2c_table, encode_c2c_hello};
     if cmsg.comm_mode != COMM_C2C {
         return super::turbo_doorbell::TurboDoorbell::start_plain(
-            npu_ctx, cache_dir, max_batch, cmsg.mtp,
+            npu_ctx, cache_dir, max_batch, cmsg.mtp, &cmsg.tune,
         );
     }
     let ch_c = std::sync::Arc::clone(ch);
@@ -617,6 +617,7 @@ pub(crate) fn open_turbo_doorbell(
         cmsg.c2c_channels,
         max_batch,
         cmsg.mtp,
+        &cmsg.tune,
         out_phy,
         out_bytes,
         cmsg.require_1hop,

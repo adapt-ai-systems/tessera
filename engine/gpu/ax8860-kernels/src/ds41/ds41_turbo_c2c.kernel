@@ -7,6 +7,14 @@ param hidden = 5120 in 1024..=1048576 step 1024
 param exp_lo = 32 in 4..=65536 step 4
 param exp_hi = 36 in 4..=65536 step 4
 param exp_joined = 40 in [1, 2, 4, 5, 8, 10, 20, 40]
+param up_buffers = 3 in 1..=8
+param down_buffers = 3 in 1..=8
+param pipe_buffers = 4 in 1..=8
+param attn_short_window = 256 in 256..=512 step 256
+param attn_short_selected = 256 in 0..=512 step 256
+param attn_split_cores = 1 in [0, 1]
+param attn_out_early = 4 in 0..=10
+param attn_out_abufs = 2 in 1..=4
 param prog_kb = 1920 in 512..=4096
 param q_rank_raw = 1280 in 256..=1536 step 256
 param q_rank = 1536 in 512..=1048576 step 512
@@ -36,11 +44,11 @@ compress compressed
 #   Doorbell B: [experts_{lo|hi}(C2C AR) -> hyper_step(attn_next) -> attn_in(next) -> optional idx_q(next)]
 resident {
     run attn = "selected_attention_bf16.kernel" (n_cores, batch = 1, heads = attn_heads, width = kv_dim, window = attn_window, selected = attn_selected, total = attn_total)
-    run attn_win = "selected_attention_bf16.kernel" (n_cores, batch = 1, heads = attn_heads, width = kv_dim, window = 256, selected = 256, total = attn_total, split_cores = 1, mask_window = attn_window)
+    run attn_win = "selected_attention_bf16.kernel" (n_cores, batch = 1, heads = attn_heads, width = kv_dim, window = attn_short_window, selected = attn_short_selected, total = attn_total, split_cores = attn_split_cores, mask_window = attn_window)
     run attn_rows = "selected_attention_bf16.kernel" (n_cores, batch, heads = attn_heads, width = kv_dim, window = attn_window, selected = attn_selected, total = attn_total)
-    run attn_out = "ds41_attention_out.kernel" (n_cores, batch, heads = attn_heads, width = kv_dim, rotary = rotary, groups = o_groups, rank_of_group = o_rank, outputs = hidden, rounds = rounds, rank = rank, channels = channels)
-    run experts_lo = "split_experts_nvfp4.kernel" (n_cores, batch, slices = exp_lo, hidden = hidden, up_buffers = 3, down_buffers = 3, joined = exp_joined, rounds = rounds, rank = rank, channels = channels)
-    run experts_hi = "split_experts_nvfp4.kernel" (n_cores, batch, slices = exp_hi, hidden = hidden, up_buffers = 3, down_buffers = 3, joined = exp_joined, rounds = rounds, rank = rank, channels = channels)
+    run attn_out = "ds41_attention_out.kernel" (n_cores, batch, heads = attn_heads, width = kv_dim, rotary = rotary, groups = o_groups, rank_of_group = o_rank, outputs = hidden, early = attn_out_early, a_buffers = attn_out_abufs, rounds = rounds, rank = rank, channels = channels)
+    run experts_lo = "split_experts_nvfp4.kernel" (n_cores, batch, slices = exp_lo, hidden = hidden, up_buffers = up_buffers, down_buffers = down_buffers, joined = exp_joined, pipe_buffers = pipe_buffers, rounds = rounds, rank = rank, channels = channels)
+    run experts_hi = "split_experts_nvfp4.kernel" (n_cores, batch, slices = exp_hi, hidden = hidden, up_buffers = up_buffers, down_buffers = down_buffers, joined = exp_joined, pipe_buffers = pipe_buffers, rounds = rounds, rank = rank, channels = channels)
     run hyper_step = "shifted_hyper_step.kernel" (n_cores, batch, streams = 4, hidden = hidden)
     run gate_proj = "product_nvfp4.kernel" (n_cores, batch, inputs = hidden, outputs = kv_dim)
     run attn_in = "ds41_attention_in.kernel" (n_cores, batch, inputs = hidden, rank_of_query = q_rank_raw, q_rank_pad = q_rank, heads = attn_heads, width = kv_dim, rotary = rotary)

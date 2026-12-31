@@ -23,12 +23,12 @@ use tessera_ax8860::qwen4::doorbell::{Context, Kernel, RemoteMap, SignalBlock};
 #[cfg(feature = "ax8860")]
 use tessera_ax8860::qwen4::math::dsb_sy;
 
-pub use super::mtp::tier_exp_slices;
 #[cfg(feature = "ax8860")]
 use super::mtp::{
     OFF_SLICE_DN_S, OFF_SLICE_DN_W, OFF_SLICE_GU_S, OFF_SLICE_GU_W, SPLIT_SLICE_BYTES,
-    SplitSliceJob, batch_tiers, tier_def_strings,
+    SplitSliceJob, batch_tiers,
 };
+pub use super::tune::{Ds41Tune, TierTune, tier_exp_slices};
 #[cfg(feature = "ax8860")]
 use super::turbo_proto::{PhyProj, host_barrier};
 #[cfg(feature = "ax8860")]
@@ -152,6 +152,7 @@ impl TurboDoorbell {
         cache_dir: Option<PathBuf>,
         max_batch: usize,
         mtp: bool,
+        tune: &Ds41Tune,
     ) -> Result<Self, String> {
         if let Some(ref d) = cache_dir {
             let _ = fs::create_dir_all(d);
@@ -159,19 +160,15 @@ impl TurboDoorbell {
         let batches = batch_tiers(max_batch, mtp);
         let mut slots = Vec::with_capacity(batches.len());
         for &b in &batches {
-            let (elo, ehi) = tier_exp_slices(b);
-            let s = tier_def_strings(b, elo, ehi);
-            let defs = [
-                "n_cores=4",
-                &s[0],
-                &s[1],
-                &s[2],
-                &s[3],
-                &s[4],
-                "compressed=0",
-            ];
+            let tt = tune.tier(b);
+            let (elo, ehi) = (tt.exp_lo as usize, tt.exp_hi as usize);
+            let s = tune.kernel_defs(b);
+            let mut defs: Vec<&str> = Vec::with_capacity(s.len() + 2);
+            defs.push("n_cores=4");
+            defs.extend(s.iter().map(String::as_str));
+            defs.push("compressed=0");
             let cmds = TurboCmdSet::from_source(tessera_ax8860_kernels::DS41_TURBO, &defs)?;
-            let tag = format!("ds41_turbo_b{b}_sp_{elo}_{ehi}_v06");
+            let tag = format!("ds41_turbo_b{b}_sp_{elo}_{ehi}_j{}_v07", tt.exp_joined);
             let kernel = load_plain_kernel(ctx, cache_dir.as_ref(), &tag, &defs)?;
             slots.push(alloc_slot(ctx, b, elo, ehi, kernel, cmds)?);
         }
@@ -187,6 +184,7 @@ impl TurboDoorbell {
         channels: u8,
         max_batch: usize,
         mtp: bool,
+        tune: &Ds41Tune,
         out_phy: u64,
         out_bytes: usize,
         require_1hop: bool,
@@ -203,21 +201,14 @@ impl TurboDoorbell {
         let batches = batch_tiers(max_batch, mtp);
         let mut compiled = Vec::with_capacity(batches.len());
         for &b in &batches {
-            let (elo, ehi) = tier_exp_slices(b);
-            let s = tier_def_strings(b, elo, ehi);
+            let tt = tune.tier(b);
+            let (elo, ehi) = (tt.exp_lo as usize, tt.exp_hi as usize);
+            let s = tune.kernel_defs(b);
             let (rk, ch_s) = (format!("rank={rank}"), format!("channels={ch}"));
-            let defs = [
-                "n_cores=4",
-                &s[0],
-                &s[1],
-                &s[2],
-                &s[3],
-                &s[4],
-                "rounds=2",
-                &rk,
-                &ch_s,
-                "compressed=0",
-            ];
+            let mut defs: Vec<&str> = Vec::with_capacity(s.len() + 5);
+            defs.push("n_cores=4");
+            defs.extend(s.iter().map(String::as_str));
+            defs.extend(["rounds=2", rk.as_str(), ch_s.as_str(), "compressed=0"]);
             let cmds = TurboCmdSet::from_source(tessera_ax8860_kernels::DS41_TURBO_C2C, &defs)?;
             let module = parsed.module(&defs)?;
             compiled.push((b, elo, ehi, cmds, module));

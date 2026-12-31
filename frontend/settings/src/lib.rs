@@ -733,16 +733,6 @@ pub fn ax8860_worker() -> Option<String> {
         .filter(|v| !v.trim().is_empty())
 }
 
-/// AX8860P C2C channel count, honoring `TESSERA_AX8860_C2C_CHANNELS`.
-#[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
-pub fn ax8860_c2c_channels() -> u8 {
-    std::env::var("TESSERA_AX8860_C2C_CHANNELS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(2)
-        .clamp(1, 2) as u8
-}
-
 /// Default carveout lender settings, honoring lender environment overrides.
 #[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
 pub fn attic_default() -> Attic {

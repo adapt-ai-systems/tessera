@@ -11,6 +11,7 @@ param limit = 10.0
 param up_buffers = 2 in 1..=64
 param down_buffers = 2 in 1..=16
 param joined = 10 in [1, 2, 4, 5, 8, 10, 20, 40]
+param pipe_buffers = 4 in 1..=8
 param param_buffers = 16 in 1..=1024
 param rounds = 2 in 0..=8
 param rank = 0 in 0..=(1 << rounds) - 1
@@ -67,7 +68,7 @@ segment {
     buffer out bf16[batch, hidden]
     buffer params[param_buffers] u8[512 + 32 * 128 * 2]
     buffer dparams[param_buffers] u8[512 + 4 * 128 * 2]
-    let pbufs = min(4, mine)
+    let pbufs = min(pipe_buffers, mine)
     buffer partial[pbufs * 2] fp32[sum_rows, 128]
     buffer gu[pbufs] bf16[batch, 256]
     buffer gs[pbufs] bf16[batch, 128]

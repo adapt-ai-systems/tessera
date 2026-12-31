@@ -1,6 +1,7 @@
 //! Host-to-worker binary protocol for on-chip DS4.1-Flash turbo execution.
 
 use super::doorbell::{DS41_ENGRAM_IN, DS41_HIDDEN};
+use super::tune::Ds41Tune;
 use crate::c2c::RankInfo;
 use std::fmt::Write as _;
 use tessera_ax8860::qwen4::gguf::{bf16_to_f32, f32_to_bf16};
@@ -222,6 +223,7 @@ pub(crate) struct TurboConfigMsg {
     pub debug_layer0: bool,
     pub profile: bool,
     pub mtp: bool,
+    pub tune: Ds41Tune,
 }
 
 /// One active slot's input for a batched token step.
@@ -401,13 +403,14 @@ pub(crate) fn encode_config(m: &TurboConfigMsg) -> Vec<u8> {
     out.push(u8::from(m.debug_layer0));
     out.push(u8::from(m.profile));
     out.push(u8::from(m.mtp));
+    m.tune.encode(&mut out);
     out
 }
 
 pub(crate) fn decode_config(rd: &mut Reader<'_>) -> Result<TurboConfigMsg, String> {
-    let json = String::from_utf8(rd.bytes()?).map_err(|e| e.to_string())?;
+    let config_json = String::from_utf8(rd.bytes()?).map_err(|e| e.to_string())?;
     Ok(TurboConfigMsg {
-        config_json: json,
+        config_json,
         max_layers: rd.u32()?,
         max_batch: rd.u32()?,
         max_seq: rd.u32()?,
@@ -418,6 +421,7 @@ pub(crate) fn decode_config(rd: &mut Reader<'_>) -> Result<TurboConfigMsg, Strin
         debug_layer0: rd.u8()? != 0,
         profile: rd.u8()? != 0,
         mtp: rd.u8()? != 0,
+        tune: Ds41Tune::decode(rd)?,
     })
 }
 
@@ -733,6 +737,21 @@ pub(crate) fn encode_reset_slot(slot_id: u32) -> Vec<u8> {
     out.push(MSG_RESET_SLOT);
     push_u32(&mut out, slot_id);
     out
+}
+
+/// Installs panic/error forwarding to host over `ch`.
+#[cfg(feature = "ax8860")]
+pub(crate) fn set_panic_hook(
+    ch: &std::sync::Arc<crate::axcl_rt::DeviceWorkerChannel>,
+    rank: usize,
+) {
+    let ch_panic = std::sync::Arc::clone(ch);
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!("[rank {rank}] PANIC: {info}");
+        append_log_file("/tmp/ds41_panic.log", &msg);
+        append_log_file("/tmp/ds41_worker_err.txt", &msg);
+        let _ = ch_panic.send_framed(&encode_error(&msg));
+    }));
 }
 
 pub(crate) fn encode_error(msg: &str) -> Vec<u8> {

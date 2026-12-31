@@ -20,6 +20,8 @@ use super::mtp_worker::{MTP_B_EXEC, MtpWorkerState};
 #[cfg(feature = "ax8860")]
 use super::ops::{DS41_1214_GUARD, RopeTable, accum_bf16_par, store_bf16_par};
 #[cfg(feature = "ax8860")]
+use super::tune::Ds41Tune;
+#[cfg(feature = "ax8860")]
 use super::turbo_doorbell::TurboDoorbell;
 #[cfg(feature = "ax8860")]
 use super::turbo_host::batch_tier;
@@ -29,7 +31,7 @@ use super::turbo_proto::{
     MSG_PARK_RESIDENT, MSG_READY, MSG_RESET_SLOT, MSG_SHUTDOWN, MSG_STEP_BATCH_REQ, PhyManifest,
     Reader, SlotStepReq, StepProf, append_log_file, decode_mtp_commit, decode_mtp_draft_req,
     decode_mtp_markov_req, decode_step_req, encode_error, encode_step_resp_log, fmt_vec_bf16,
-    fmt_vec_f32, host_all_reduce_bf16, recv_worker_init, update_top5_bf16,
+    fmt_vec_f32, host_all_reduce_bf16, recv_worker_init, set_panic_hook, update_top5_bf16,
 };
 #[cfg(feature = "ax8860")]
 use super::weights::{Ds41Config, KvCaches, quant_win_kv};
@@ -62,6 +64,7 @@ struct TurboState {
     bos_guard: bool,
     debug_layer0: bool,
     profile: bool,
+    tune: Ds41Tune,
     manifest: PhyManifest,
     cpu_layers: Vec<CpuLayer>,
     kv_src_idx: Vec<usize>,
@@ -103,19 +106,12 @@ impl TurboState {
 
     fn rope_phys(&self, l: usize) -> (u64, u64, u64) {
         let base = self.b.rope_ctrl.phy;
-        if self.cfg.compress_ratios[l] > 0 {
-            (
-                base + OFF_YARN_COS as u64,
-                base + OFF_YARN_SINF as u64,
-                base + OFF_YARN_SINI as u64,
-            )
+        let (c, f, i) = if self.cfg.compress_ratios[l] > 0 {
+            (OFF_YARN_COS, OFF_YARN_SINF, OFF_YARN_SINI)
         } else {
-            (
-                base + OFF_PLAIN_COS as u64,
-                base + OFF_PLAIN_SINF as u64,
-                base + OFF_PLAIN_SINI as u64,
-            )
-        }
+            (OFF_PLAIN_COS, OFF_PLAIN_SINF, OFF_PLAIN_SINI)
+        };
+        (base + c as u64, base + f as u64, base + i as u64)
     }
 
     fn attn_in_addrs(&self, l: usize) -> [u64; 17] {
@@ -468,7 +464,10 @@ impl TurboState {
                     &[]
                 };
                 write_attn_meta_buf(&mut self.b.attn_order, &mut self.b.attn_mask, n_win, ci);
-                let (at, win_only) = (self.attn_addrs(l, 0, sid), n_win <= 256 && ci.len() <= 256);
+                let (at, win_only) = (
+                    self.attn_addrs(l, 0, sid),
+                    self.tune.use_short_attn(n_win, ci.len()),
+                );
                 if self.db.is_c2c {
                     self.db.exec_doorbell_a(
                         &mut self.b.tbl,
@@ -525,7 +524,10 @@ impl TurboState {
                         );
                         prev_meta = Some((n_win, ci));
                     }
-                    let (at, short) = (self.attn_addrs(l, b, sid), n_win <= 256 && ci.len() <= 256);
+                    let (at, short) = (
+                        self.attn_addrs(l, b, sid),
+                        self.tune.use_short_attn(n_win, ci.len()),
+                    );
                     if b + 1 < n {
                         self.db.exec_attn(&mut self.b.tbl, &at, short)?;
                     } else {
@@ -781,13 +783,7 @@ pub fn run_worker(
     threads: usize,
 ) -> Result<(), String> {
     let ch = Arc::new(DeviceWorkerChannel::open()?);
-    let ch_panic = Arc::clone(&ch);
-    std::panic::set_hook(Box::new(move |info| {
-        let msg = format!("[rank {rank}] PANIC: {info}");
-        append_log_file("/tmp/ds41_panic.log", &msg);
-        append_log_file("/tmp/ds41_worker_err.txt", &msg);
-        let _ = ch_panic.send_framed(&encode_error(&msg));
-    }));
+    set_panic_hook(&ch, rank);
     let res = run_worker_inner(&ch, rank, world, cache_dir, threads);
     if let Err(ref e) = res {
         append_log_file("/tmp/ds41_worker_err.txt", &format!("[rank {rank}] {e}"));
@@ -845,12 +841,10 @@ fn run_worker_inner(
         out_bytes,
         cache_dir,
     )?;
-
     let scmm = StaticCmm::upload(&npu_ctx, &cfg, &cpu_layers, &final_norm)?;
     let kv_init = alloc_kv_slots(&npu_ctx, &cfg, max_batch, max_seq, max_seq_pad)?;
     let (slots, kv_cmm, kv_src_idx) = (kv_init.slots, kv_init.kv_cmm, kv_init.kv_src_idx);
     let b = DynCmm::alloc(&npu_ctx, alloc_b, buf_out_hid)?;
-
     let plain_rope = RopeTable::build(
         cfg.rope_head_dim,
         max_seq,
@@ -900,6 +894,7 @@ fn run_worker_inner(
         bos_guard: cmsg.bos_guard,
         debug_layer0: cmsg.debug_layer0,
         profile: cmsg.profile,
+        tune: cmsg.tune,
         manifest,
         cpu_layers,
         kv_src_idx,
@@ -934,6 +929,7 @@ fn run_worker_inner(
             MSG_MTP_DRAFT_REQ => {
                 let (sid, start_pos, seed_e, noise_e) = decode_mtp_draft_req(&mut rd)?;
                 let mtp = state.mtp.as_mut().ok_or("MTP not initialized")?;
+                let (r, w) = (state.rank, state.world);
                 mtp.run_draft_block(
                     &state.pool,
                     &mut state.db,
@@ -941,8 +937,8 @@ fn run_worker_inner(
                     &state.ch,
                     &state.plain_rope,
                     &state.manifest.lm_head,
-                    state.rank,
-                    state.world,
+                    r,
+                    w,
                     sid as usize,
                     start_pos as usize,
                     &seed_e,
@@ -960,14 +956,15 @@ fn run_worker_inner(
             MSG_MTP_COMMIT => {
                 let (sid, start_pos, n_acc) = decode_mtp_commit(&mut rd)?;
                 let mtp = state.mtp.as_mut().ok_or("MTP not initialized")?;
+                let (nl, ws) = (state.cfg.n_layers, state.cfg.window_size);
                 mtp.commit_verify(
                     &mut state.db,
                     &mut state.b,
                     &state.plain_rope,
                     &mut state.kv_cmm[sid],
                     &mut state.slots[sid],
-                    state.cfg.n_layers,
-                    state.cfg.window_size,
+                    nl,
+                    ws,
                     sid,
                     start_pos,
                     n_acc,

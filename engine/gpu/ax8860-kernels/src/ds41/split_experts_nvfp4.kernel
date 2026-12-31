@@ -63,19 +63,28 @@ segment {
     let dbufs = min(down_buffers, sets)
     buffer d[dbufs] fp4[joined * 128, most * 128]
     buffer ds[dbufs] u8[joined, most, 4 * 128 * 2]
-    buffer inner[groups] bf16[batch, most * 128]
+    let ibufs = min(2, groups)
+    buffer inner[ibufs] bf16[batch, most * 128]
     buffer sums[(groups > 1) * products + (groups == 1)] fp32[sum_rows, 128]
     buffer out bf16[batch, hidden]
     buffer params[param_buffers] u8[512 + most * 4 * 128 * 2]
+    let pbufs = min(4, mine)
+    buffer partial[pbufs * 2] fp32[sum_rows, 128]
+    buffer gu[pbufs] bf16[batch, 256]
+    buffer gs[pbufs] bf16[batch, 128]
+    buffer us[pbufs] bf16[batch, 128]
+    buffer gate_b[pbufs] bf16[batch, 128]
+    buffer above_b[pbufs] bf16[batch, 128]
+    buffer up_b[pbufs] bf16[batch, 128]
+    buffer z_b[pbufs] bf16[batch, 128]
     for g in 0..groups {
         let here = min(most, mine - g * most)
         for i in 0..here {
             let slice = g * most + i
             let at = slice % buffers
+            let pb = slice % pbufs
             w[at][:] = load gate_up[core * mine + slice] on sdma[slice % 2]
             ws[at][:] = load gate_up_scales[core * mine + slice] on sdma[slice % 2]
-            buffer partial[2] fp32[sum_rows, 128]
-            buffer gu bf16[batch, 256]
             for half in 0..2 {
                 let unit = (2 * slice + half) % 4
                 for pass in 0..passes {
@@ -83,29 +92,27 @@ segment {
                     let ps = params[((2 * slice + half) * passes + pass) % param_buffers]
                     ps[:] = dau.add_zeros(ws[at][half, pass, :])
                     if passes == 1 {
-                        gu[:, 128 * half..+128] = conv.nvfp4(xs[:, of], w[at][128 * half..+128, of], ps) on conv[unit]
+                        gu[pb][:, 128 * half..+128] = conv.nvfp4(xs[:, of], w[at][128 * half..+128, of], ps) on conv[unit]
                     }
                     if passes > 1 && pass == 0 {
-                        partial[half][:] = conv.nvfp4.first(xs[:, of], w[at][128 * half..+128, of], ps) on conv[unit]
+                        partial[pb * 2 + half][:] = conv.nvfp4.first(xs[:, of], w[at][128 * half..+128, of], ps) on conv[unit]
                     }
                     if pass > 0 && pass < passes - 1 {
-                        partial[half][:] = conv.nvfp4.middle(xs[:, of], w[at][128 * half..+128, of], ps) on conv[unit]
+                        partial[pb * 2 + half][:] = conv.nvfp4.middle(xs[:, of], w[at][128 * half..+128, of], ps) on conv[unit]
                     }
                     if passes > 1 && pass == passes - 1 {
-                        gu[:, 128 * half..+128] = conv.nvfp4.last(xs[:, of], w[at][128 * half..+128, of], ps, partial[half]) on conv[unit]
+                        gu[pb][:, 128 * half..+128] = conv.nvfp4.last(xs[:, of], w[at][128 * half..+128, of], ps, partial[pb * 2 + half]) on conv[unit]
                     }
                 }
             }
             let unit = slice % 4
-            buffer gs bf16[batch, 128]
-            buffer us bf16[batch, 128]
-            gs[:] = teng.mul(gu[:, ..128], scales[slice, 0, 0]) on teng[unit]
-            us[:] = teng.mul(gu[:, 128..], scales[slice, 1, 0]) on teng[unit]
-            gate = teng.silu_min(table, gs, high) on teng[unit]
-            above = teng.max(us, low) on teng[unit]
-            up = teng.min(above, high) on teng[unit]
-            z = teng.mul(gate, up) on teng[unit]
-            inner[g][:, 128 * i..+128] = teng.mul(z, factors[slice, :, ..1]) on teng[unit]
+            gs[pb][:] = teng.mul(gu[pb][:, ..128], scales[slice, 0, 0]) on teng[unit]
+            us[pb][:] = teng.mul(gu[pb][:, 128..], scales[slice, 1, 0]) on teng[unit]
+            gate_b[pb][:] = teng.silu_min(table, gs[pb], high) on teng[unit]
+            above_b[pb][:] = teng.max(us[pb], low) on teng[unit]
+            up_b[pb][:] = teng.min(above_b[pb], high) on teng[unit]
+            z_b[pb][:] = teng.mul(gate_b[pb], up_b[pb]) on teng[unit]
+            inner[g % ibufs][:, 128 * i..+128] = teng.mul(z_b[pb], factors[slice, :, ..1]) on teng[unit]
         }
         for set in 0..sets {
             let dat = set % dbufs
@@ -119,7 +126,7 @@ segment {
                 let ps = params[p % param_buffers][..512 + here * 4 * 128 * 2]
                 ps[:] = dau.add_zeros(ds[dat][j, ..here, :])
                 let ws = d[dat][128 * j..+128, ..128 * here]
-                let from = inner[g][:, ..128 * here]
+                let from = inner[g % ibufs][:, ..128 * here]
                 let unit = p % 4
                 if groups == 1 {
                     out[:, 128 * p..+128] = conv.nvfp4(from, ws, ps) on conv[unit]

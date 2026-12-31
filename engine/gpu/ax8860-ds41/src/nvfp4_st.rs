@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tessera_ax8860::qwen4::gguf::{
     bf16_to_f32, f16_to_f32, f32_to_bf16, fp8_to_f32, pack_f32_mxfp8, pack_f32_nvfp4,
 };
@@ -34,10 +34,20 @@ pub(crate) struct TensorMeta {
     pub len: u64,
 }
 
+struct EngramRam {
+    weight: Vec<u8>,
+    scale: Vec<u8>,
+    w_cols: usize,
+    s_cols: usize,
+    n_rows: usize,
+    is_mxfp4: bool,
+}
+
 /// Local safetensors directory index with lazy `pread` shard access.
 pub(crate) struct StDir {
     pub tensors: HashMap<String, TensorMeta>,
     files: Mutex<HashMap<PathBuf, Arc<File>>>,
+    ram_engram: HashMap<usize, OnceLock<EngramRam>>,
 }
 
 impl StDir {
@@ -73,9 +83,19 @@ impl StDir {
         for path in shard_files {
             parse_header(&path, &mut tensors)?;
         }
+        let mut ram_engram = HashMap::new();
+        for k in tensors.keys() {
+            if let Some(rest) = k.strip_prefix("layers.")
+                && let Some(id_s) = rest.strip_suffix(".engram.embed.weight")
+                && let Ok(lid) = id_s.parse::<usize>()
+            {
+                ram_engram.insert(lid, OnceLock::new());
+            }
+        }
         Ok(Self {
             tensors,
             files: Mutex::new(HashMap::new()),
+            ram_engram,
         })
     }
 
@@ -447,8 +467,82 @@ impl StDir {
         Ok(())
     }
 
+    /// True if all active Engram layers are in host RAM.
+    pub fn engram_in_ram(&self, layer_ids: &[usize]) -> bool {
+        !layer_ids.is_empty()
+            && layer_ids
+                .iter()
+                .all(|l| self.ram_engram.get(l).is_some_and(|c| c.get().is_some()))
+    }
+
+    /// Preloads Engram embedding tables into host RAM if `MemAvailable` permits.
+    pub fn start_engram_preload(st: &Arc<Self>, layer_ids: &[usize]) {
+        let mut plans = Vec::new();
+        let mut total_bytes = 0u64;
+        for &lid in layer_ids {
+            let wk = format!("layers.{lid}.engram.embed.weight");
+            let sk = format!("layers.{lid}.engram.embed.scale");
+            if let (Ok(wm), Ok(sm)) = (st.meta(&wk), st.meta(&sk))
+                && st.ram_engram.contains_key(&lid)
+            {
+                total_bytes = total_bytes.saturating_add(wm.len).saturating_add(sm.len);
+                plans.push((lid, wm.clone(), sm.clone()));
+            }
+        }
+        if plans.is_empty() || total_bytes == 0 {
+            return;
+        }
+        let avail = host_mem_available_bytes();
+        let margin = 16u64 << 30;
+        if avail < total_bytes.saturating_add(margin) {
+            eprintln!(
+                "[engram-ram] skipping preload ({:.2} GiB needed, {:.2} GiB available)",
+                total_bytes as f64 / 1073741824.0,
+                avail as f64 / 1073741824.0,
+            );
+            return;
+        }
+        eprintln!(
+            "[engram-ram] background preload starting: {} tables ({:.2} GiB, {:.2} GiB avail)",
+            plans.len(),
+            total_bytes as f64 / 1073741824.0,
+            avail as f64 / 1073741824.0,
+        );
+        for (lid, wm, sm) in plans {
+            let weak: Weak<StDir> = Arc::downgrade(st);
+            let _ = std::thread::Builder::new()
+                .name(format!("engram-ram-l{lid}"))
+                .spawn(move || preload_engram_layer(weak, lid, wm, sm));
+        }
+    }
+
     /// Reads and dequantizes host Engram rows to BF16.
     pub fn read_engram(&self, layer_id: usize, ids: &[u64]) -> Result<Vec<u16>, String> {
+        if let Some(ram) = self.ram_engram.get(&layer_id).and_then(OnceLock::get) {
+            let hd = if ram.is_mxfp4 {
+                ram.w_cols * 2
+            } else {
+                ram.w_cols
+            };
+            let gs = hd / ram.s_cols;
+            let mut out = vec![0u16; ids.len() * hd];
+            for (idx, &row) in ids.iter().enumerate() {
+                let r = row as usize;
+                if r >= ram.n_rows {
+                    return Err(format!("engram L{layer_id} row {row} >= {}", ram.n_rows));
+                }
+                let w_row = &ram.weight[r * ram.w_cols..(r + 1) * ram.w_cols];
+                let s_row = &ram.scale[r * ram.s_cols..(r + 1) * ram.s_cols];
+                dequant_engram_row(
+                    w_row,
+                    s_row,
+                    ram.is_mxfp4,
+                    gs,
+                    &mut out[idx * hd..(idx + 1) * hd],
+                );
+            }
+            return Ok(out);
+        }
         let wm = self.meta(&format!("layers.{layer_id}.engram.embed.weight"))?;
         let sm = self.meta(&format!("layers.{layer_id}.engram.embed.scale"))?;
         let (w_cols, s_cols) = (wm.shape[1], sm.shape[1]);
@@ -467,27 +561,107 @@ impl StDir {
             let r = row as usize;
             pread_all(&wf, wm.offset + (r * w_cols) as u64, &mut w_row)?;
             pread_all(&sf, sm.offset + (r * s_cols) as u64, &mut s_row)?;
-            let dst = &mut out[idx * hd..(idx + 1) * hd];
-            if is_mxfp4 {
-                let bpg = gs / 2;
-                for (g, &sb) in s_row.iter().enumerate() {
-                    let sv = ue8m0_f32(sb);
-                    for j in 0..bpg {
-                        let byte = w_row[g * bpg + j];
-                        dst[g * gs + 2 * j] = f32_to_bf16(FP4_LUT[(byte & 0x0f) as usize] * sv);
-                        dst[g * gs + 2 * j + 1] = f32_to_bf16(FP4_LUT[(byte >> 4) as usize] * sv);
-                    }
-                }
-            } else {
-                for (g, &sb) in s_row.iter().enumerate() {
-                    let sv = ue8m0_f32(sb);
-                    for j in 0..gs {
-                        dst[g * gs + j] = f32_to_bf16(fp8_to_f32(w_row[g * gs + j]) * sv);
-                    }
-                }
-            }
+            dequant_engram_row(
+                &w_row,
+                &s_row,
+                is_mxfp4,
+                gs,
+                &mut out[idx * hd..(idx + 1) * hd],
+            );
         }
         Ok(out)
+    }
+}
+
+fn dequant_engram_row(w_row: &[u8], s_row: &[u8], is_mxfp4: bool, gs: usize, dst: &mut [u16]) {
+    if is_mxfp4 {
+        let bpg = gs / 2;
+        for (g, &sb) in s_row.iter().enumerate() {
+            let sv = ue8m0_f32(sb);
+            for j in 0..bpg {
+                let byte = w_row[g * bpg + j];
+                dst[g * gs + 2 * j] = f32_to_bf16(FP4_LUT[(byte & 0x0f) as usize] * sv);
+                dst[g * gs + 2 * j + 1] = f32_to_bf16(FP4_LUT[(byte >> 4) as usize] * sv);
+            }
+        }
+    } else {
+        for (g, &sb) in s_row.iter().enumerate() {
+            let sv = ue8m0_f32(sb);
+            for j in 0..gs {
+                dst[g * gs + j] = f32_to_bf16(fp8_to_f32(w_row[g * gs + j]) * sv);
+            }
+        }
+    }
+}
+
+fn host_mem_available_bytes() -> u64 {
+    let Ok(txt) = fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            return kb.saturating_mul(1024);
+        }
+    }
+    0
+}
+
+fn preload_chunked(weak: &Weak<StDir>, f: &File, base: u64, len: usize) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    let step = 16 * 1024 * 1024;
+    let mut pos = 0usize;
+    while pos < len {
+        if weak.strong_count() == 0 {
+            return None;
+        }
+        let end = (pos + step).min(len);
+        if pread_all(f, base + pos as u64, &mut buf[pos..end]).is_err() {
+            return None;
+        }
+        pos = end;
+    }
+    Some(buf)
+}
+
+fn preload_engram_layer(weak: Weak<StDir>, lid: usize, wm: TensorMeta, sm: TensorMeta) {
+    let t0 = std::time::Instant::now();
+    let (wf, sf) = {
+        let Some(st) = weak.upgrade() else {
+            return;
+        };
+        let (Ok(wf), Ok(sf)) = (st.file_for(&wm.shard), st.file_for(&sm.shard)) else {
+            return;
+        };
+        (wf, sf)
+    };
+    let Some(scale) = preload_chunked(&weak, &sf, sm.offset, sm.len as usize) else {
+        return;
+    };
+    let Some(weight) = preload_chunked(&weak, &wf, wm.offset, wm.len as usize) else {
+        return;
+    };
+    let Some(st) = weak.upgrade() else {
+        return;
+    };
+    if let Some(cell) = st.ram_engram.get(&lid) {
+        let _ = cell.set(EngramRam {
+            weight,
+            scale,
+            w_cols: wm.shape[1],
+            s_cols: sm.shape[1],
+            n_rows: wm.shape[0],
+            is_mxfp4: wm.dtype == "U8",
+        });
+        let gib = (wm.len + sm.len) as f64 / 1073741824.0;
+        eprintln!(
+            "[engram-ram] L{lid} ready ({gib:.2} GiB) in {:.2}s",
+            t0.elapsed().as_secs_f64()
+        );
     }
 }
 

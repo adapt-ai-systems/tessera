@@ -720,8 +720,23 @@ fn compile_c2c_tiers() {
             "channels=2",
             "compressed=0",
         ];
-        let _ = parsed
+        let m = parsed
             .module(&defs)
             .unwrap_or_else(|e| panic!("B={b}: {e}"));
+        let c0 = &m.cores[0];
+        let mut addrs: Vec<u32> = c0
+            .code
+            .iter()
+            .filter_map(|c| c.ocm.first().copied())
+            .collect();
+        let total_codes = addrs.len();
+        addrs.sort_unstable();
+        addrs.dedup();
+        assert_eq!(
+            addrs.len(),
+            total_codes,
+            "B={b} spilled OCM microcode: {}/{total_codes} unique",
+            addrs.len()
+        );
     }
 }

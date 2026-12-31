@@ -97,6 +97,13 @@ impl Ds41TurboCluster {
         if let Some(lim) = hcfg.max_layers {
             cfg.n_layers = cfg.n_layers.min(lim);
         }
+        let active_engram: Vec<usize> = cfg
+            .engram_layer_ids
+            .iter()
+            .copied()
+            .filter(|&l| l < cfg.n_layers)
+            .collect();
+        StDir::start_engram_preload(&st, &active_engram);
         let has_mtp = st.has("mtp.0.main_proj.weight") && st.has("mtp.2.markov_head.embed.weight");
         let use_mtp = hcfg.mtp && has_mtp && cfg.n_layers >= 40;
         let max_batch = hcfg.max_batch.clamp(1, DS41_B16_BATCH);
@@ -332,16 +339,31 @@ impl Ds41TurboCluster {
             });
         }
         if !eng_jobs.is_empty() {
-            let st_ref = &self.st;
-            let results: Vec<(usize, Result<Vec<u16>, String>)> = std::thread::scope(|sc| {
-                let mut hs = Vec::with_capacity(eng_jobs.len());
+            let active_engram: Vec<usize> = self
+                .cfg
+                .engram_layer_ids
+                .iter()
+                .copied()
+                .filter(|&l| l < self.cfg.n_layers)
+                .collect();
+            if self.st.engram_in_ram(&active_engram) {
                 for (row_idx, elayer, ids) in &eng_jobs {
-                    hs.push(sc.spawn(move || (*row_idx, st_ref.read_engram(*elayer, ids))));
+                    reqs[*row_idx]
+                        .engrams
+                        .push(self.st.read_engram(*elayer, ids)?);
                 }
-                hs.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            for (row_idx, res) in results {
-                reqs[row_idx].engrams.push(res?);
+            } else {
+                let st_ref = &self.st;
+                let results: Vec<(usize, Result<Vec<u16>, String>)> = std::thread::scope(|sc| {
+                    let mut hs = Vec::with_capacity(eng_jobs.len());
+                    for (row_idx, elayer, ids) in &eng_jobs {
+                        hs.push(sc.spawn(move || (*row_idx, st_ref.read_engram(*elayer, ids))));
+                    }
+                    hs.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                for (row_idx, res) in results {
+                    reqs[row_idx].engrams.push(res?);
+                }
             }
         }
         let eng_ms = t_step.elapsed().as_secs_f64() * 1e3;

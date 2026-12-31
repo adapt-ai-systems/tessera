@@ -861,7 +861,7 @@ pub(crate) fn run_sparse_comp_idx(
                 let slots_ptr = slots.as_mut_ptr() as usize;
                 let hid_ptr = hid_u16.as_ptr() as usize;
                 let iq_ptr = iq_raw.as_ptr() as usize;
-                pool.parallel_n(n.min(8), |tid, nt| {
+                pool.parallel_n(n.min(12), |tid, nt| {
                     let mut x_f = vec![0.0f32; DS41_HIDDEN];
                     for r in (tid..n).step_by(nt) {
                         unsafe {
@@ -921,7 +921,7 @@ pub(crate) fn run_sparse_comp_idx(
     if n > 1 && !same_slot_causal && latents.iter().any(Option::is_some) {
         let kv_ptr = kv_cmm.as_mut_ptr() as usize;
         let lat_ptr = latents.as_mut_ptr() as usize;
-        pool.parallel_n(n.min(8), |tid, nt| {
+        pool.parallel_n(n.min(12), |tid, nt| {
             for r in (tid..n).step_by(nt) {
                 unsafe {
                     if let Some(ref mut lat) = *(lat_ptr as *mut Option<Vec<f32>>).add(r) {

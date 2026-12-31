@@ -11,8 +11,8 @@ pub fn tier_exp_slices(batch: usize) -> (usize, usize) {
         1 => (32, 36),
         2 => (48, 64),
         4 => (64, 116),
-        8 => (128, 192),
-        16 => (64, 192),
+        8 => (128, 256),
+        16 => (192, 384),
         _ => (64, 128),
     }
 }
@@ -23,8 +23,8 @@ pub(crate) fn tier_prog_kb(batch: usize) -> usize {
 }
 
 /// Returns `exp_joined` parameter for `split_experts_nvfp4`.
-pub(crate) fn tier_exp_joined(batch: usize) -> usize {
-    if batch >= 16 { 4 } else { 10 }
+pub(crate) fn tier_exp_joined(_batch: usize) -> usize {
+    10
 }
 
 #[cfg(feature = "ax8860")]

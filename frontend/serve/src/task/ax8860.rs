@@ -85,11 +85,10 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         }
         None => (false, 2),
     };
-    let worker_env = tessera_frontend_settings::ax8860_worker();
     let tune = ax_tune(&o.knobs());
     let ax_cfg = AxConfig {
         model_dir: o.model.clone(),
-        worker_bin: resolve_ax_worker(worker_env.as_deref()),
+        worker_bin: resolve_ax_worker(),
         max_batch,
         max_seq: o.max_model_len.max(64),
         max_layers: o.config.layer_limit(),

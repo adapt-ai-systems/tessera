@@ -725,14 +725,6 @@ pub fn check_dir() -> Option<PathBuf> {
         .or_else(|| Some(std::env::home_dir()?.join(".cache/tessera/check")))
 }
 
-/// Optional AX8860P worker path, honoring `TESSERA_AX8860_WORKER`.
-#[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
-pub fn ax8860_worker() -> Option<String> {
-    std::env::var("TESSERA_AX8860_WORKER")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-}
-
 /// Default carveout lender settings, honoring lender environment overrides.
 #[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
 pub fn attic_default() -> Attic {

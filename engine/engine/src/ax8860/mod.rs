@@ -20,8 +20,8 @@ use tessera_engine_settings::{Pick, Settings};
 use tessera_lower::{Knobs, Plan, Slot, Weight};
 use tessera_run::{GpuError, Profile, Run, SampleRow};
 
-/// Default on-chip worker path for AXCL userworker launch.
-pub(crate) const DEFAULT_AX_WORKER: &str = "/tmp/ax8860_ds41_worker";
+/// Default worker binary name for AXCL userworker launch.
+pub(crate) const DEFAULT_AX_WORKER: &str = "ax8860_ds41_worker";
 
 #[cfg(test)]
 mod ax8860_test;
@@ -160,12 +160,28 @@ pub struct AxConfig {
     pub tune: Ds41Tune,
 }
 
-/// Resolves the on-chip AX8860P worker executable path.
-pub fn resolve_ax_worker(explicit: Option<&str>) -> String {
-    match explicit {
-        Some(path) if !path.trim().is_empty() => path.trim().to_string(),
-        _ => DEFAULT_AX_WORKER.to_string(),
+/// Discovers a worker executable in standard locations.
+pub(crate) fn discover_worker(name: &str) -> String {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(name);
+        if sibling.is_file() {
+            return sibling.to_string_lossy().into_owned();
+        }
     }
+    for dir in ["/usr/local/bin", "/usr/bin"] {
+        let candidate = PathBuf::from(dir).join(name);
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    name.to_string()
+}
+
+/// Discovers the default worker executable in standard locations.
+pub fn resolve_ax_worker() -> String {
+    discover_worker(DEFAULT_AX_WORKER)
 }
 
 /// Wraps an AX8860P driver error into `tessera_engine_hooks::Error`.

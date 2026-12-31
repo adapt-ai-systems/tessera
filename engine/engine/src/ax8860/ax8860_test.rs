@@ -1,13 +1,16 @@
 use crate::ax8860::{
-    DEFAULT_AX_WORKER, apply_allowed, ax_tune, group_rows, order_picks, resolve_ax_worker,
+    DEFAULT_AX_WORKER, apply_allowed, ax_tune, discover_worker, group_rows, order_picks,
+    resolve_ax_worker,
 };
 use crate::{Allowed, Knobs, Row};
 
 #[test]
 fn resolve_worker() {
-    assert_eq!(resolve_ax_worker(None), DEFAULT_AX_WORKER);
-    assert_eq!(resolve_ax_worker(Some("   ")), DEFAULT_AX_WORKER);
-    assert_eq!(resolve_ax_worker(Some(" /opt/bin/w ")), "/opt/bin/w");
+    assert_eq!(resolve_ax_worker(), discover_worker(DEFAULT_AX_WORKER));
+    assert_eq!(
+        discover_worker("nonexistent_worker_bin"),
+        "nonexistent_worker_bin"
+    );
 }
 
 #[test]

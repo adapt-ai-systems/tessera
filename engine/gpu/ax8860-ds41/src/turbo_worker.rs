@@ -468,7 +468,7 @@ impl TurboState {
                     &[]
                 };
                 write_attn_meta_buf(&mut self.b.attn_order, &mut self.b.attn_mask, n_win, ci);
-                let (at, win_only) = (self.attn_addrs(l, 0, sid), ci.is_empty());
+                let (at, win_only) = (self.attn_addrs(l, 0, sid), n_win <= 256 && ci.len() <= 256);
                 if self.db.is_c2c {
                     self.db.exec_doorbell_a(
                         &mut self.b.tbl,
@@ -525,11 +525,11 @@ impl TurboState {
                         );
                         prev_meta = Some((n_win, ci));
                     }
-                    let at = self.attn_addrs(l, b, sid);
+                    let (at, short) = (self.attn_addrs(l, b, sid), n_win <= 256 && ci.len() <= 256);
                     if b + 1 < n {
-                        self.db.exec_attn(&mut self.b.tbl, &at, ci.is_empty())?;
+                        self.db.exec_attn(&mut self.b.tbl, &at, short)?;
                     } else {
-                        (last_at, last_win) = (at, ci.is_empty());
+                        (last_at, last_win) = (at, short);
                     }
                 }
                 prof.attn_cpu += t_at.elapsed().as_secs_f64() * 1e3;

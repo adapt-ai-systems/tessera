@@ -491,39 +491,30 @@ impl StDir {
             return;
         }
         let avail = host_mem_available_bytes();
-        let mut budget = avail.saturating_sub(6u64 << 30);
-        let mut plans = Vec::new();
-        let mut planned_bytes = 0u64;
-        for (lid, wm, sm) in cands {
-            let full = wm.len.saturating_add(sm.len);
-            if full <= budget {
-                budget -= full;
-                planned_bytes = planned_bytes.saturating_add(full);
-                plans.push((lid, wm, sm, true));
-            } else if sm.len <= budget {
-                budget -= sm.len;
-                planned_bytes = planned_bytes.saturating_add(sm.len);
-                plans.push((lid, wm, sm, false));
-            }
-        }
-        if plans.is_empty() {
+        let total: u64 = cands
+            .iter()
+            .map(|(_, wm, sm)| wm.len.saturating_add(sm.len))
+            .sum();
+        let margin = 16u64 << 30;
+        if avail < total.saturating_add(margin) {
             eprintln!(
-                "[engram-ram] skipping preload ({:.2} GiB avail)",
+                "[engram-ram] skipping preload ({:.2} GiB needed, {:.2} GiB avail)",
+                total as f64 / 1073741824.0,
                 avail as f64 / 1073741824.0,
             );
             return;
         }
         eprintln!(
             "[engram-ram] background preload starting: {} layers ({:.2} GiB of {:.2} GiB avail)",
-            plans.len(),
-            planned_bytes as f64 / 1073741824.0,
+            cands.len(),
+            total as f64 / 1073741824.0,
             avail as f64 / 1073741824.0,
         );
-        for (lid, wm, sm, load_weight) in plans {
+        for (lid, wm, sm) in cands {
             let weak: Weak<StDir> = Arc::downgrade(st);
             let _ = std::thread::Builder::new()
                 .name(format!("engram-ram-l{lid}"))
-                .spawn(move || preload_engram_layer(weak, lid, wm, sm, load_weight));
+                .spawn(move || preload_engram_layer(weak, lid, wm, sm, true));
         }
     }
 

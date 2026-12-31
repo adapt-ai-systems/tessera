@@ -10,9 +10,11 @@ param n_cores = 4 in [4]
 param batch = 1 in 1..=32
 param heads = 16 in 4..=128 step 4
 param width = 512 in 64..=1024 step 64
-param window = 512 in 0..=8192 step 512
-param selected = 512 in 0..=8192 step 512
+param window = 512 in 0..=8192 step 256
+param selected = 512 in 0..=8192 step 256
 param total = 65536 in 1..=1048576
+param split_cores = 0 in [0, 1]
+param mask_window = 512 in 512..=8192 step 512
 
 cores n_cores
 
@@ -23,10 +25,10 @@ let some = context / cores
 let wide = div_ceil(width, 128) * 128
 
 input q bf16[batch, heads * width]
-input recent bf16[max(window, 1), width]
+input recent bf16[max(window, mask_window), width]
 input older bf16[total, width]
-input order s32[max(selected, 8)]
-input mask fp32[batch, context]
+input order s32[max(selected, 512)]
+input mask fp32[batch, max(window, mask_window) + max(selected, 512)]
 input sink fp32[rows, 1]
 input scale fp32[1]
 output out bf16[batch, heads * width]
@@ -51,11 +53,21 @@ segment {
     for h in 0..heads {
         let at = h * batch..+batch
         queries[at, :] = load q[:, h * width..+width] on sdma[h % 2]
-        if window > 0 {
-            seen[at, ..window / cores] = load mask[:, core * (window / cores)..+window / cores] on sdma[h % 2]
+        if split_cores == 0 {
+            if window > 0 {
+                seen[at, ..window / cores] = load mask[:, core * (window / cores)..+window / cores] on sdma[h % 2]
+            }
+            if selected > 0 {
+                seen[at, window / cores..] = load mask[:, window + core * (selected / cores)..+selected / cores] on sdma[h % 2]
+            }
         }
-        if selected > 0 {
-            seen[at, window / cores..] = load mask[:, window + core * (selected / cores)..+selected / cores] on sdma[h % 2]
+        if split_cores == 1 {
+            if core < 2 {
+                seen[at, :] = load mask[:, core * some..+some] on sdma[h % 2]
+            }
+            if core >= 2 {
+                seen[at, :] = load mask[:, mask_window + (core - 2) * some..+some] on sdma[h % 2]
+            }
         }
     }
     let q_parts = div_ceil(width, 384)
@@ -65,15 +77,29 @@ segment {
     buffer kv bf16[some, width]
     for t in 0..some / 128 {
         let to = t * 128..+128
-        let near = window / cores
-        if t * 128 < near {
-            kv[to, :] = load recent[core * near + t * 128..+128, :] on sdma[t % 2]
+        if split_cores == 0 {
+            let near = window / cores
+            if t * 128 < near {
+                kv[to, :] = load recent[core * near + t * 128..+128, :] on sdma[t % 2]
+            }
+            if t * 128 >= near {
+                let far = core * (selected / cores) + t * 128 - near
+                for half in 0..2 {
+                    list = load order[far + 64 * half..+64] on sdma[half]
+                    kv[t * 128 + 64 * half..+64, :] = load older[list, :] on sdma[half]
+                }
+            }
         }
-        if t * 128 >= near {
-            let far = core * (selected / cores) + t * 128 - near
-            for half in 0..2 {
-                list = load order[far + 64 * half..+64] on sdma[half]
-                kv[t * 128 + 64 * half..+64, :] = load older[list, :] on sdma[half]
+        if split_cores == 1 {
+            if core < 2 {
+                kv[to, :] = load recent[core * some + t * 128..+128, :] on sdma[t % 2]
+            }
+            if core >= 2 {
+                let far = (core - 2) * some + t * 128
+                for half in 0..2 {
+                    list = load order[far + 64 * half..+64] on sdma[half]
+                    kv[t * 128 + 64 * half..+64, :] = load older[list, :] on sdma[half]
+                }
             }
         }
         for part in 0..q_parts {

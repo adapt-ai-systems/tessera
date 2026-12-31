@@ -135,13 +135,18 @@ fn product_cmd(
     inputs: u32,
     outputs: u32,
 ) -> CommandSpec {
-    CommandSpec::new(alias, primitive)
+    let cmd = CommandSpec::new(alias, primitive)
         .param("n_cores", knobs.n_cores)
         .param("batch", batch)
         .param("inputs", inputs)
         .param("outputs", outputs)
         .param("joined", knobs.joined)
-        .param("buffers", knobs.buffers)
+        .param("buffers", knobs.buffers);
+    if primitive == Primitive::ProductMxfp8 {
+        cmd.param("sum_buffers", knobs.mxfp8_sum_buffers)
+    } else {
+        cmd
+    }
 }
 
 struct SplitParams {
@@ -168,7 +173,9 @@ fn split_cmd(
         .param("up_buffers", p.up_buffers)
         .param("down_buffers", p.down_buffers)
         .param("joined", p.joined)
+        .param("most", knobs.split_experts_most)
         .param("apart", u32::from(knobs.split_experts_apart))
+        .param("param_buffers", knobs.param_buffers)
         .param("rounds", p.rounds);
     if p.rounds > 0 {
         cmd = cmd
@@ -630,7 +637,21 @@ impl ModelArchConfig {
                     .param("width", mla.kv_dim)
                     .param("window", mla.window)
                     .param("selected", mla.selected)
-                    .param("total", mla.total),
+                    .param("total", mla.total)
+                    .param("split_cores", u32::from(knobs.attn_split_cores)),
+            );
+        }
+        if knobs.short_window + knobs.short_selected > 0 {
+            spec.push(
+                CommandSpec::new("attn_short", Primitive::SelectedAttentionBf16)
+                    .param("n_cores", knobs.n_cores)
+                    .param("batch", batch)
+                    .param("heads", mla.heads)
+                    .param("width", mla.kv_dim)
+                    .param("window", knobs.short_window)
+                    .param("selected", knobs.short_selected)
+                    .param("total", mla.total)
+                    .param("split_cores", u32::from(knobs.attn_split_cores)),
             );
         }
         let mut attn_out = CommandSpec::new("attn_out", Primitive::AttentionOutMxfp8)
@@ -642,6 +663,8 @@ impl ModelArchConfig {
             .param("groups", mla.o_groups)
             .param("rank_of_group", mla.o_rank)
             .param("outputs", self.hidden)
+            .param("a_buffers", knobs.attn_out_buffers)
+            .param("early", knobs.attn_out_early)
             .param("rounds", rounds);
         if rounds > 0 {
             attn_out = attn_out
@@ -703,7 +726,8 @@ impl ModelArchConfig {
                 .param("q_rank_pad", mla.q_rank_pad)
                 .param("heads", mla.heads)
                 .param("width", mla.kv_dim)
-                .param("rotary", mla.rotary),
+                .param("rotary", mla.rotary)
+                .param("early", knobs.attn_in_early),
         );
         if let Some(idx_out) = mla.idx_out {
             spec.push(product_cmd(

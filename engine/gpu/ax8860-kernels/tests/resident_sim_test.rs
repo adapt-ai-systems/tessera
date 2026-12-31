@@ -2,7 +2,8 @@
 
 use ax_sim::exec::{ADDRESS_UNIT, Chip, Kernel as SimKernel, Memory};
 use ax_sim::link::{Chips, Fabric};
-use ax_tinyc::asm::ChipAddress;
+use ax_sim::timing::{Costs, simulate};
+use ax_tinyc::asm::{ChipAddress, write_axmodel};
 use ax_tinyc::f32_to_bf16;
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -519,4 +520,75 @@ fn disk_cache_hits() {
     let buckets = cache.compile_buckets(&arch, 0, &knobs).expect("buckets");
     assert_eq!(buckets.len(), 2);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sim_knob_sweep() {
+    let time_prim = |prim: Primitive, params: &[(&str, ParamValue)]| -> f64 {
+        let m = compile_primitive(prim, params).expect("compile prim");
+        let axm = write_axmodel(&m).expect("axmodel");
+        simulate(&axm, &Costs::AX8860P).expect("simulate").total
+    };
+
+    let mut exp_times = Vec::new();
+    for (most, joined, up_bufs) in [(1u32, 10u32, 2u32), (8, 10, 2), (8, 40, 2), (8, 10, 3)] {
+        let ns = time_prim(
+            Primitive::SplitExpertsNvfp4,
+            &[
+                ("n_cores", 4u32.into()),
+                ("batch", 1u32.into()),
+                ("slices", 32u32.into()),
+                ("hidden", 5120u32.into()),
+                ("most", most.into()),
+                ("joined", joined.into()),
+                ("up_buffers", up_bufs.into()),
+                ("down_buffers", 2u32.into()),
+                ("rounds", 0u32.into()),
+            ],
+        );
+        assert!(ns > 0.0);
+        exp_times.push(ns);
+    }
+    assert_ne!(exp_times[0], exp_times[1]);
+    assert_ne!(exp_times[1], exp_times[2]);
+
+    let attn_heads = time_prim(
+        Primitive::SelectedAttentionBf16,
+        &[
+            ("n_cores", 4u32.into()),
+            ("batch", 1u32.into()),
+            ("heads", 16u32.into()),
+            ("width", 512u32.into()),
+            ("window", 256u32.into()),
+            ("selected", 256u32.into()),
+            ("total", 65_536u32.into()),
+            ("split_cores", 0u32.into()),
+        ],
+    );
+    let attn_ctx = time_prim(
+        Primitive::SelectedAttentionBf16,
+        &[
+            ("n_cores", 4u32.into()),
+            ("batch", 1u32.into()),
+            ("heads", 16u32.into()),
+            ("width", 512u32.into()),
+            ("window", 256u32.into()),
+            ("selected", 256u32.into()),
+            ("total", 65_536u32.into()),
+            ("split_cores", 1u32.into()),
+        ],
+    );
+    assert!(attn_heads > 0.0 && attn_ctx > 0.0 && attn_heads != attn_ctx);
+
+    let ds = ModelArchConfig::deepseek_v41(4);
+    for (most, joined, up_bufs, split) in [(1u32, 40u32, 3u32, false), (8, 10, 2, true)] {
+        let mut knobs = ds.default_knobs();
+        knobs.split_experts_most = most;
+        knobs.tier_exp_joined = Some(joined as usize);
+        knobs.up_buffers = up_bufs;
+        knobs.attn_split_cores = split;
+        let bundle = compile_resident(&ds.build_spec(1, 0, &knobs).unwrap()).expect("sweep bundle");
+        assert_eq!(bundle.residency.reloads, 0);
+        assert!(bundle.command("attn_short").is_some());
+    }
 }

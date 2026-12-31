@@ -79,8 +79,10 @@ def sum_cores(out, parts, batch, size) {
 }
 
 # Ring-buffered 512-channel split NVFP4 matmul.
+param split_buffers = 4 in 1..=16
+
 def split_product(x_part, weights, scales_of, first, inputs, into, outputs) {
-    let ring = min(4, outputs / 128)
+    let ring = min(split_buffers, outputs / 128)
     let passes = inputs / 512
     buffer wb[ring] fp4[128, inputs]
     buffer sb[ring] fp8[128, inputs / 16]

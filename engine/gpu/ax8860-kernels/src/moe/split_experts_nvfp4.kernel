@@ -10,7 +10,8 @@ param hidden = 5120 in 1024..=1048576 step 1024
 param limit = 10.0
 param up_buffers = 4 in 1..=64
 param down_buffers = 2 in 1..=16
-param joined = 10 in [1, 2, 4, 5, 8, 10, 20]
+param joined = 10 in [1, 2, 4, 5, 8, 10, 20, 40]
+param most = 8 in [1, 2, 4, 8]
 param apart = 0 in [0, 1]
 param param_buffers = 16 in 1..=1024
 param rounds = 2 in 0..=8
@@ -23,7 +24,6 @@ assert slices % cores == 0, "each core must have the same number of slices"
 let mine = slices / cores
 let passes = hidden / 1024
 let products = hidden / 128
-let most = 8
 let groups = div_ceil(mine, most)
 let sum_rows = div_ceil(batch, 8) * 8
 let parts = channels << rounds
@@ -68,7 +68,7 @@ segment {
     buffer inner[groups] bf16[batch, most * 128]
     buffer sums[need_sums * products + (1 - need_sums)] fp32[sum_rows, 128]
     buffer out bf16[batch, hidden]
-    buffer params[param_buffers] u8[512 + most * 4 * 128 * 2]
+    buffer params[param_buffers] u8[512 + max(most * 4, 32) * 128 * 2]
     for g in 0..groups {
         let here = min(most, mine - g * most)
         for i in 0..here {

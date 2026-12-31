@@ -82,6 +82,16 @@ pub struct KernelKnobs {
     pub command_group: Option<u32>,
     pub joined: u32,
     pub split_experts_apart: bool,
+    pub split_experts_most: u32,
+    pub param_buffers: u32,
+    pub attn_split_cores: bool,
+    pub short_window: u32,
+    pub short_selected: u32,
+    pub attn_out_buffers: u32,
+    pub attn_out_early: u32,
+    pub attn_in_early: u32,
+    pub mxfp8_sum_buffers: u32,
+    pub ddr_pad_bytes: usize,
     pub tier_exp_lo: Option<usize>,
     pub tier_exp_hi: Option<usize>,
     pub tier_exp_joined: Option<usize>,
@@ -108,6 +118,16 @@ impl Default for KernelKnobs {
             command_group: None,
             joined: 2,
             split_experts_apart: false,
+            split_experts_most: 8,
+            param_buffers: 16,
+            attn_split_cores: true,
+            short_window: 256,
+            short_selected: 256,
+            attn_out_buffers: 2,
+            attn_out_early: 4,
+            attn_in_early: 8,
+            mxfp8_sum_buffers: 4,
+            ddr_pad_bytes: 256,
             tier_exp_lo: None,
             tier_exp_hi: None,
             tier_exp_joined: None,
@@ -121,7 +141,7 @@ impl Default for KernelKnobs {
 }
 
 fn valid_split_joined(j: usize) -> bool {
-    matches!(j, 1 | 2 | 4 | 5 | 8 | 10 | 20)
+    matches!(j, 1 | 2 | 4 | 5 | 8 | 10 | 20 | 40)
 }
 
 impl KernelKnobs {
@@ -157,6 +177,36 @@ impl KernelKnobs {
         }
         if let Some(v) = get("split_experts_apart") {
             out.split_experts_apart = v != 0;
+        }
+        if let Some(v) = get("split_experts_most") {
+            out.split_experts_most = v as u32;
+        }
+        if let Some(v) = get("param_buffers") {
+            out.param_buffers = v as u32;
+        }
+        if let Some(v) = get("attn_split_cores") {
+            out.attn_split_cores = v != 0;
+        }
+        if let Some(v) = get("short_window") {
+            out.short_window = v as u32;
+        }
+        if let Some(v) = get("short_selected") {
+            out.short_selected = v as u32;
+        }
+        if let Some(v) = get("attn_out_buffers") {
+            out.attn_out_buffers = v as u32;
+        }
+        if let Some(v) = get("attn_out_early") {
+            out.attn_out_early = v as u32;
+        }
+        if let Some(v) = get("attn_in_early") {
+            out.attn_in_early = v as u32;
+        }
+        if let Some(v) = get("mxfp8_sum_buffers") {
+            out.mxfp8_sum_buffers = v as u32;
+        }
+        if let Some(v) = get("ddr_pad_bytes") {
+            out.ddr_pad_bytes = v as usize;
         }
         if let Some(v) = get("tier_exp_lo") {
             out.tier_exp_lo = Some(v as usize);
@@ -233,6 +283,21 @@ impl KernelKnobs {
         if self.batch_buckets.is_empty() || self.batch_buckets.contains(&0) {
             return Err("batch_buckets must contain positive batch sizes".into());
         }
+        if !matches!(self.split_experts_most, 1 | 2 | 4 | 8) {
+            return Err(format!(
+                "split_experts_most must be in [1, 2, 4, 8], got {}",
+                self.split_experts_most
+            ));
+        }
+        if self.param_buffers == 0 || self.attn_out_buffers == 0 || self.mxfp8_sum_buffers == 0 {
+            return Err("kernel buffer depths must be positive".into());
+        }
+        if self.attn_in_early == 0 {
+            return Err("attn_in_early must be positive".into());
+        }
+        if !self.short_window.is_multiple_of(256) || !self.short_selected.is_multiple_of(256) {
+            return Err("short_window and short_selected must be multiples of 256".into());
+        }
         if let Some(lo) = self.tier_exp_lo
             && lo == 0
         {
@@ -284,6 +349,16 @@ impl KernelKnobs {
         h.write_opt(self.command_group);
         h.write_u32(self.joined);
         h.write_bool(self.split_experts_apart);
+        h.write_u32(self.split_experts_most);
+        h.write_u32(self.param_buffers);
+        h.write_bool(self.attn_split_cores);
+        h.write_u32(self.short_window);
+        h.write_u32(self.short_selected);
+        h.write_u32(self.attn_out_buffers);
+        h.write_u32(self.attn_out_early);
+        h.write_u32(self.attn_in_early);
+        h.write_u32(self.mxfp8_sum_buffers);
+        h.write_u64(self.ddr_pad_bytes as u64);
         h.write_opt_usize(self.tier_exp_lo);
         h.write_opt_usize(self.tier_exp_hi);
         h.write_opt_usize(self.tier_exp_joined);

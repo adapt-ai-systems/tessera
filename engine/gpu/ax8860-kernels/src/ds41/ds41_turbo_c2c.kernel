@@ -36,6 +36,7 @@ compress compressed
 #   Doorbell B: [experts_{lo|hi}(C2C AR) -> hyper_step(attn_next) -> attn_in(next) -> optional idx_q(next)]
 resident {
     run attn = "selected_attention_bf16.kernel" (n_cores, batch = 1, heads = attn_heads, width = kv_dim, window = attn_window, selected = attn_selected, total = attn_total)
+    run attn_win = "selected_attention_bf16.kernel" (n_cores, batch = 1, heads = attn_heads, width = kv_dim, window = attn_window, selected = 0, total = attn_total)
     run attn_rows = "selected_attention_bf16.kernel" (n_cores, batch, heads = attn_heads, width = kv_dim, window = attn_window, selected = attn_selected, total = attn_total)
     run attn_out = "ds41_attention_out.kernel" (n_cores, batch, heads = attn_heads, width = kv_dim, rotary = rotary, groups = o_groups, rank_of_group = o_rank, outputs = hidden, rounds = rounds, rank = rank, channels = channels)
     run experts_lo = "split_experts_nvfp4.kernel" (n_cores, batch, slices = exp_lo, hidden = hidden, up_buffers = 3, down_buffers = 3, joined = exp_joined, rounds = rounds, rank = rank, channels = channels)

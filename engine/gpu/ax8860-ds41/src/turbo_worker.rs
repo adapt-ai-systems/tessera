@@ -468,17 +468,18 @@ impl TurboState {
                     &[]
                 };
                 write_attn_meta_buf(&mut self.b.attn_order, &mut self.b.attn_mask, n_win, ci);
-                let at = self.attn_addrs(l, 0, sid);
+                let (at, win_only) = (self.attn_addrs(l, 0, sid), ci.is_empty());
                 if self.db.is_c2c {
                     self.db.exec_doorbell_a(
                         &mut self.b.tbl,
                         Some(&at),
+                        win_only,
                         &ao,
                         Some((&ffn_hy, &gate_a)),
                     )?;
                 } else {
                     self.db
-                        .exec_doorbell_a(&mut self.b.tbl, Some(&at), &ao, None)?;
+                        .exec_doorbell_a(&mut self.b.tbl, Some(&at), win_only, &ao, None)?;
                     self.b.out_hid.inval_fast(b_exec * dim * 2)?;
                     self.host_reduce_hid(b_exec, &mut prof)?;
                     self.db
@@ -488,7 +489,7 @@ impl TurboState {
                 let t_at = Instant::now();
                 let hd = self.cfg.head_dim;
                 let mut prev_meta: Option<(usize, &[usize])> = None;
-                let mut last_at = [0u64; 11];
+                let (mut last_at, mut last_win) = ([0u64; 11], false);
                 for (b, req) in reqs.iter().enumerate() {
                     let sid = req.slot_id as usize;
                     if same_slot_causal {
@@ -526,9 +527,9 @@ impl TurboState {
                     }
                     let at = self.attn_addrs(l, b, sid);
                     if b + 1 < n {
-                        self.db.exec_attn(&mut self.b.tbl, &at)?;
+                        self.db.exec_attn(&mut self.b.tbl, &at, ci.is_empty())?;
                     } else {
-                        last_at = at;
+                        (last_at, last_win) = (at, ci.is_empty());
                     }
                 }
                 prof.attn_cpu += t_at.elapsed().as_secs_f64() * 1e3;
@@ -537,12 +538,18 @@ impl TurboState {
                     self.db.exec_doorbell_a(
                         &mut self.b.tbl,
                         Some(&last_at),
+                        last_win,
                         &ao,
                         Some((&ffn_hy, &gate_a)),
                     )?;
                 } else {
-                    self.db
-                        .exec_doorbell_a(&mut self.b.tbl, Some(&last_at), &ao, None)?;
+                    self.db.exec_doorbell_a(
+                        &mut self.b.tbl,
+                        Some(&last_at),
+                        last_win,
+                        &ao,
+                        None,
+                    )?;
                     self.b.out_hid.inval_fast(b_exec * dim * 2)?;
                     self.host_reduce_hid(b_exec, &mut prof)?;
                     self.db
@@ -715,10 +722,11 @@ impl TurboState {
             self.manifest.layers[0].hc_attn_proj.w,
             2 * self.cfg.n_layers,
         );
-        let v_base = self.rank * DS41_VOCAB_TP4_RAW;
-        let mut best_id = vec![v_base as u32; n];
-        let mut best_val = vec![f32::NEG_INFINITY; n];
-        let mut top5 = [(0u32, f32::NEG_INFINITY); 5];
+        let (v_base, mut top5) = (
+            self.rank * DS41_VOCAB_TP4_RAW,
+            [(0u32, f32::NEG_INFINITY); 5],
+        );
+        let (mut best_id, mut best_val) = (vec![v_base as u32; n], vec![f32::NEG_INFINITY; n]);
         for ch in 0..DS41_VOCAB_CHUNKS {
             let lmp = self.manifest.lm_head[ch];
             if ch == 0 {
@@ -746,14 +754,8 @@ impl TurboState {
             && n == 1
             && let Some(ref mut mtp) = self.mtp
         {
-            mtp.seed_mtp_kv_row(
-                &mut self.db,
-                &mut self.b,
-                &self.plain_rope,
-                reqs[0].slot_id as usize,
-                reqs[0].pos as usize,
-                0,
-            )?;
+            let (sid, pos) = (reqs[0].slot_id as usize, reqs[0].pos as usize);
+            mtp.seed_mtp_kv_row(&mut self.db, &mut self.b, &self.plain_rope, sid, pos, 0)?;
         }
         if dbg {
             self.b.hyper.inval_fast(dim * 4)?;

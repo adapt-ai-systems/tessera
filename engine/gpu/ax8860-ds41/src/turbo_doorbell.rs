@@ -50,6 +50,7 @@ pub(crate) struct TurboCmdLayout {
 pub(crate) struct TurboCmdSet {
     pub(crate) words: usize,
     pub(crate) attn: TurboCmdLayout,
+    pub(crate) attn_win: TurboCmdLayout,
     pub(crate) attn_rows: TurboCmdLayout,
     pub(crate) attn_out: TurboCmdLayout,
     pub(crate) experts_lo: TurboCmdLayout,
@@ -85,6 +86,7 @@ impl TurboCmdSet {
         Ok(Self {
             words: cmds.words as usize,
             attn: req("attn")?,
+            attn_win: req("attn_win")?,
             attn_rows: req("attn_rows")?,
             attn_out: req("attn_out")?,
             experts_lo: req("experts_lo")?,
@@ -540,8 +542,13 @@ impl TurboDoorbell {
         &mut self,
         tbl: &mut CmmBuf,
         attn_addrs: &[u64; 11],
+        win_only: bool,
     ) -> Result<(), String> {
-        let c_at = self.cmds.attn.clone();
+        let c_at = if win_only {
+            self.cmds.attn_win.clone()
+        } else {
+            self.cmds.attn.clone()
+        };
         self.exec_chain(tbl, &[(&c_at, attn_addrs)])
     }
 
@@ -551,11 +558,16 @@ impl TurboDoorbell {
         &mut self,
         tbl: &mut CmmBuf,
         attn_addrs: Option<&[u64; 11]>,
+        attn_win_only: bool,
         out_base_addrs: &[u64; 10],
         ffn_hyper_gate: Option<(&[u64; 12], &[u64; 5])>,
     ) -> Result<(), String> {
         let (c_at, c_ao, c_hy, c_gt) = (
-            self.cmds.attn.clone(),
+            if attn_win_only {
+                self.cmds.attn_win.clone()
+            } else {
+                self.cmds.attn.clone()
+            },
             self.cmds.attn_out.clone(),
             self.cmds.hyper_step.clone(),
             self.cmds.gate_proj.clone(),

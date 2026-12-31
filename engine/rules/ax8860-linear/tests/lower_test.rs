@@ -1,4 +1,4 @@
-use ax_sim::{sim_conv_s4_lut_matmul, timing::Costs, timing::simulate};
+use ax_sim::{conv_lut_lookup, timing::Costs, timing::simulate, unpack_conv_weight_lut};
 use ax_tinyc::{
     DEFAULT_S4_LUT_FP8_E4M3,
     asm::{parse, print, read_axmodel, write_axmodel},
@@ -50,8 +50,20 @@ fn simulates_w4a8_pipeline() {
     let ex: Vec<f32> = (0..4)
         .map(|r| (0..32).map(|c| x[c] * w[r * 32 + c]).sum())
         .collect();
-    let sc = [p.scale; 4];
-    let sim = sim_conv_s4_lut_matmul(&x, &p.bytes, &sc, 4, 32, 32, &DEFAULT_S4_LUT_FP8_E4M3);
+    let lut = unpack_conv_weight_lut(&DEFAULT_S4_LUT_FP8_E4M3);
+    let sim: Vec<f32> = (0..4)
+        .map(|r| {
+            p.bytes[r * 16..(r + 1) * 16]
+                .iter()
+                .enumerate()
+                .map(|(j, &b)| {
+                    let lo = conv_lut_lookup(&lut, b & 0x0f) * p.scale;
+                    let hi = conv_lut_lookup(&lut, (b >> 4) & 0x0f) * p.scale;
+                    x[2 * j] * lo + x[2 * j + 1] * hi
+                })
+                .sum()
+        })
+        .collect();
     assert!(sqnr_db(&w, &unpack_w4_s4(&p)) > 18.0 && sqnr_db(&ex, &sim) > 18.0);
     assert_eq!(quant_s8(&x).unwrap().0.len(), 32);
     assert_eq!(quant_lut4(&w, &NF4_CENTROIDS, 32).unwrap().1.len(), 4);

@@ -339,31 +339,32 @@ impl Ds41TurboCluster {
             });
         }
         if !eng_jobs.is_empty() {
-            let active_engram: Vec<usize> = self
-                .cfg
-                .engram_layer_ids
-                .iter()
-                .copied()
-                .filter(|&l| l < self.cfg.n_layers)
-                .collect();
-            if self.st.engram_in_ram(&active_engram) {
-                for (row_idx, elayer, ids) in &eng_jobs {
-                    reqs[*row_idx]
-                        .engrams
-                        .push(self.st.read_engram(*elayer, ids)?);
+            let mut slots_out: Vec<Option<Vec<u16>>> = vec![None; eng_jobs.len()];
+            let mut disk_idx = Vec::new();
+            for (ji, (_, elayer, ids)) in eng_jobs.iter().enumerate() {
+                if self.st.engram_layer_full(*elayer) {
+                    slots_out[ji] = Some(self.st.read_engram(*elayer, ids)?);
+                } else {
+                    disk_idx.push(ji);
                 }
-            } else {
+            }
+            if !disk_idx.is_empty() {
                 let st_ref = &self.st;
-                let results: Vec<(usize, Result<Vec<u16>, String>)> = std::thread::scope(|sc| {
-                    let mut hs = Vec::with_capacity(eng_jobs.len());
-                    for (row_idx, elayer, ids) in &eng_jobs {
-                        hs.push(sc.spawn(move || (*row_idx, st_ref.read_engram(*elayer, ids))));
+                let jobs_ref = &eng_jobs;
+                let res: Vec<(usize, Result<Vec<u16>, String>)> = std::thread::scope(|sc| {
+                    let mut hs = Vec::with_capacity(disk_idx.len());
+                    for &ji in &disk_idx {
+                        let (_, elayer, ref ids) = jobs_ref[ji];
+                        hs.push(sc.spawn(move || (ji, st_ref.read_engram(elayer, ids))));
                     }
                     hs.into_iter().map(|h| h.join().unwrap()).collect()
                 });
-                for (row_idx, res) in results {
-                    reqs[row_idx].engrams.push(res?);
+                for (ji, r) in res {
+                    slots_out[ji] = Some(r?);
                 }
+            }
+            for ((row_idx, _, _), val) in eng_jobs.iter().zip(slots_out) {
+                reqs[*row_idx].engrams.push(val.unwrap());
             }
         }
         let eng_ms = t_step.elapsed().as_secs_f64() * 1e3;

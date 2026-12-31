@@ -287,7 +287,7 @@ impl TurboState {
             if n == 0 || n > MTP_B_EXEC {
                 return Err(format!("invalid verify batch {n}"));
             }
-            if n <= DS41_B4_BATCH && self.max_batch >= 2 {
+            if n <= DS41_B4_BATCH && self.max_batch >= 2 && self.mtp.is_none() {
                 DS41_B4_BATCH
             } else {
                 MTP_B_EXEC

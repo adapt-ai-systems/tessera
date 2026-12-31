@@ -79,7 +79,7 @@ impl Default for KernelKnobs {
             down_buffers: 2,
             c2c_channels: 2,
             program_bytes: None,
-            batch_buckets: vec![1, 8, 32],
+            batch_buckets: vec![1, 4, 8, 16],
             compressed: false,
             command_group: None,
             joined: 2,

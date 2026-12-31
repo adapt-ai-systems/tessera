@@ -78,29 +78,36 @@ def sum_cores(out, parts, batch, size) {
     }
 }
 
-# The outputs of `batch` rows from a part of the input channels, in passes of 512 channels.
+# Ring-buffered 512-channel split NVFP4 matmul.
 def split_product(x_part, weights, scales_of, first, inputs, into, outputs) {
+    let ring = min(4, outputs / 128)
+    let passes = inputs / 512
+    buffer wb[ring] fp4[128, inputs]
+    buffer sb[ring] fp8[128, inputs / 16]
+    buffer turned[ring] fp8[32, 128]
+    buffer params[ring] u8[512 + 32 * 128]
+    buffer sum[ring] fp32[sum_rows, 128]
     for p in 0..outputs / 128 {
+        let slot = p % ring
         let rows = 128 * p..+128
-        wb = load weights[rows, first..+inputs] on sdma[1 - p % 2]
-        sb = load scales_of[rows, first / 16..+inputs / 16] on sdma[p % 2]
-        buffer sum fp32[sum_rows, 128]
-        for pass in 0..inputs / 512 {
-            turned = dau.transpose(sb[:, 32 * pass..+32])
-            params = dau.add_zeros(turned)
+        wb[slot][:] = load weights[rows, first..+inputs] on sdma[1 - p % 2]
+        sb[slot][:] = load scales_of[rows, first / 16..+inputs / 16] on sdma[p % 2]
+        for pass in 0..passes {
+            turned[slot][:] = dau.transpose(sb[slot][:, 32 * pass..+32])
+            params[slot][:] = dau.add_zeros(turned[slot])
             let xp = x_part[:, 512 * pass..+512]
-            let wp = wb[:, 512 * pass..+512]
-            if inputs == 512 {
-                into[:, rows] = conv.nvfp4(xp, wp, params) on conv[3 - p % 4]
+            let wp = wb[slot][:, 512 * pass..+512]
+            if passes == 1 {
+                into[:, rows] = conv.nvfp4(xp, wp, params[slot]) on conv[3 - p % 4]
             } else {
                 if pass == 0 {
-                    sum[:] = conv.nvfp4.first(xp, wp, params) on conv[3 - p % 4]
+                    sum[slot][:] = conv.nvfp4.first(xp, wp, params[slot]) on conv[3 - p % 4]
                 }
-                if pass > 0 && pass < inputs / 512 - 1 {
-                    sum[:] = conv.nvfp4.middle(xp, wp, params) on conv[3 - p % 4]
+                if pass > 0 && pass < passes - 1 {
+                    sum[slot][:] = conv.nvfp4.middle(xp, wp, params[slot]) on conv[3 - p % 4]
                 }
-                if pass == inputs / 512 - 1 {
-                    into[:, rows] = conv.nvfp4.last(xp, wp, params, sum) on conv[3 - p % 4]
+                if pass == passes - 1 {
+                    into[:, rows] = conv.nvfp4.last(xp, wp, params[slot], sum[slot]) on conv[3 - p % 4]
                 }
             }
         }

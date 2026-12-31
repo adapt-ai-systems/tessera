@@ -105,6 +105,7 @@ pub struct DrafterSpec {
     pub out_in: u32,
     pub small_out: u32,
     pub gated_inner: u32,
+    pub buffers: Option<u32>,
 }
 
 /// Model-agnostic architectural specification for dynamic resident compilation.
@@ -123,6 +124,7 @@ pub struct ModelArchConfig {
     pub dense_ffn: Option<DenseFfnSpec>,
     pub moe: MoeSpec,
     pub drafter: Option<DrafterSpec>,
+    pub batch_buckets: Vec<u32>,
 }
 
 fn product_cmd(
@@ -314,6 +316,7 @@ impl ModelArchConfig {
             ] {
                 h.write_u32(v);
             }
+            h.write_opt(dr.buffers);
         } else {
             h.write_bool(false);
         }
@@ -466,7 +469,7 @@ impl ModelArchConfig {
                     .param("inputs", self.hidden)
                     .param("inner", dr.gated_inner)
                     .param("joined", knobs.joined.min(4))
-                    .param("buffers", knobs.buffers),
+                    .param("buffers", dr.buffers.unwrap_or(knobs.buffers)),
             );
         }
 
@@ -508,8 +511,8 @@ impl ModelArchConfig {
                     .param("hidden", self.hidden)
                     .param("inner", inner)
                     .param("experts", experts)
-                    .opt_param("gate_up_buffers", gate_up_buffers)
-                    .opt_param("down_buffers", down_buffers),
+                    .param("gate_up_buffers", gate_up_buffers.unwrap_or(knobs.buffers))
+                    .param("down_buffers", down_buffers.unwrap_or(knobs.buffers)),
             );
         }
     }
@@ -782,6 +785,14 @@ impl ModelArchConfig {
         ));
     }
 
+    /// Returns default runtime knobs seeded with this architecture's buckets.
+    pub fn default_knobs(&self) -> KernelKnobs {
+        KernelKnobs {
+            batch_buckets: self.batch_buckets.clone(),
+            ..KernelKnobs::default()
+        }
+    }
+
     /// Hybrid GDN + FullAttention + HyperMix + Slot-MoE + Drafter preset.
     pub fn qwen4() -> Self {
         Self {
@@ -827,7 +838,9 @@ impl ModelArchConfig {
                 out_in: 2048,
                 small_out: 512,
                 gated_inner: 6144,
+                buffers: Some(2),
             }),
+            batch_buckets: vec![1, 4, 8, 16],
         }
     }
 
@@ -870,6 +883,7 @@ impl ModelArchConfig {
                 down_buffers: Some(2),
             },
             drafter: None,
+            batch_buckets: vec![1, 2, 4, 8, 16],
         }
     }
 
@@ -899,10 +913,11 @@ impl ModelArchConfig {
             moe: MoeSpec::Slots {
                 inner: 512,
                 experts: 16,
-                gate_up_buffers: Some(4),
-                down_buffers: Some(4),
+                gate_up_buffers: Some(2),
+                down_buffers: Some(2),
             },
             drafter: None,
+            batch_buckets: vec![1, 4, 8, 16],
         }
     }
 }

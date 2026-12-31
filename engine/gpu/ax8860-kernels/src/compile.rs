@@ -135,9 +135,10 @@ pub fn compile_resident(spec: &ResidentSpec) -> Result<CompiledBundle, String> {
                 program_bytes: eff_bytes,
             });
         }
-        let slack = 0xa000u32;
-        let base = peak_code_bytes(&module).saturating_sub(slack).max(4096);
-        let needed = base.next_multiple_of(1024) + attempt * 16_384;
+        let ptrs = (module.inputs.len() + module.outputs.len() + module.shared.len() + 4) as u32;
+        let code_start = 0x800u32.max((ptrs * 8).next_multiple_of(32));
+        let target_end = (code_start + peak_code_bytes(&module)).next_multiple_of(1024);
+        let needed = target_end.saturating_sub(0xbc00).max(1024) + attempt * 16_384;
         fitted.knobs.program_bytes = Some(needed);
         eff_bytes = Some(needed);
         (source, commands, module) = compile_once(&fitted)?;

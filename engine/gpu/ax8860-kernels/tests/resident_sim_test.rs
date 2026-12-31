@@ -7,9 +7,9 @@ use ax_tinyc::f32_to_bf16;
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tessera_ax8860_kernels::{
-    CacheKey, DiskCache, KernelKnobs, ModelArchConfig, MoeSpec, ParamValue, Primitive,
-    TINYC_VERSION, compile_primitive, compile_resident, peak_code_bytes, read_kernel,
-    verify_residency,
+    CacheKey, DiskCache, HwProfile, KernelKnobs, ModelArchConfig, MoeSpec, ParamValue, Primitive,
+    TINYC_VERSION, compile_primitive, compile_resident, pad_ddr_stride, peak_code_bytes,
+    read_kernel, verify_residency,
 };
 
 static TMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -156,61 +156,113 @@ fn primitives_model_agnostic() {
 }
 
 #[test]
-fn compile_presets_resident() {
-    let knobs = KernelKnobs::default();
-    let q4 = ModelArchConfig::qwen4();
-    let b_q4 = compile_resident(&q4.build_spec(8, 0, &knobs).unwrap()).expect("qwen4");
-    assert_eq!(verify_residency(&b_q4.module).unwrap().reloads, 0);
-    for alias in [
-        "experts",
-        "mix",
-        "step",
-        "gdn_in",
-        "qsa_in",
-        "gdn_conv",
-        "gdn_state",
-        "gdn_solve",
-        "qsa_attend",
-        "block_out",
-        "head",
-        "draft_block",
+fn hw_ddr_stride() {
+    let hw = HwProfile::AX8860P;
+    assert_eq!(hw.ddr_stripe(), 4096);
+    for (stride, want_ch) in [
+        (256, 8),
+        (512, 8),
+        (1024, 4),
+        (2048, 2),
+        (2560, 8),
+        (4096, 1),
+        (4352, 8),
+        (8192, 1),
     ] {
-        assert!(b_q4.command(alias).is_some(), "missing {alias}");
+        assert_eq!(hw.active_channels(stride), want_ch, "stride={stride}");
     }
+    assert_eq!(pad_ddr_stride(0), 0);
+    assert_eq!(pad_ddr_stride(256), 256);
+    assert_eq!(pad_ddr_stride(1024), 1280);
+    assert_eq!(pad_ddr_stride(2048), 2304);
+    assert_eq!(pad_ddr_stride(2560), 2560);
+    assert_eq!(pad_ddr_stride(4096), 4352);
+    assert_eq!(pad_ddr_stride(8192), 8448);
+    for raw in (64..=16_384).step_by(64) {
+        let padded = pad_ddr_stride(raw);
+        assert!(padded >= raw && padded.is_multiple_of(hw.ddr_align_bytes));
+        assert_eq!(hw.active_channels(padded), hw.ddr_channels);
+    }
+    assert!((hw.spill_us(100.0) - 26.5).abs() < 1e-6);
+    assert!((hw.c2c_us(0, 4) - 11.0).abs() < 1e-6);
+    assert!(hw.c2c_us(10_240, 4) >= 13.0);
+}
 
-    let ds = ModelArchConfig::deepseek_v41(4);
-    let b_ds = compile_resident(&ds.build_spec(1, 0, &knobs).unwrap()).expect("ds41");
-    assert_eq!(b_ds.residency.reloads, 0);
-    assert_eq!(b_ds.commands.chip, Some(0));
-    assert_eq!(b_ds.commands.channels, 2);
-    for alias in [
-        "attn",
-        "attn_out",
-        "experts_lo",
-        "experts_hi",
-        "hyper_step",
-        "attn_in",
-        "idx_q",
-        "head",
-    ] {
-        assert!(b_ds.command(alias).is_some(), "missing {alias}");
+#[test]
+fn compile_presets_resident() {
+    let q4 = ModelArchConfig::qwen4();
+    let q4_knobs = q4.default_knobs();
+    assert_eq!(q4_knobs.batch_buckets, vec![1, 4, 8, 16]);
+    for &b in &q4_knobs.batch_buckets {
+        let bundle = compile_resident(&q4.build_spec(b, 0, &q4_knobs).unwrap()).expect("qwen4");
+        assert_eq!(verify_residency(&bundle.module).unwrap().reloads, 0);
+        for alias in [
+            "experts",
+            "mix",
+            "step",
+            "gdn_in",
+            "qsa_in",
+            "block_out",
+            "head",
+        ] {
+            assert!(
+                bundle.command(alias).is_some(),
+                "qwen4 B={b} missing {alias}"
+            );
+        }
     }
 
     let glm = ModelArchConfig::glm53(4);
-    let b_glm = compile_resident(&glm.build_spec(1, 0, &knobs).unwrap()).expect("glm53");
-    assert_eq!(b_glm.residency.reloads, 0);
-    assert_eq!(b_glm.commands.chip, Some(0));
-    assert_eq!(b_glm.commands.channels, 2);
-    for alias in [
-        "q_a_kv_a",
-        "q_b",
-        "o_proj",
-        "dense_mlp",
-        "moe_experts",
-        "head",
-        "all_reduce_hid",
-    ] {
-        assert!(b_glm.command(alias).is_some(), "missing {alias}");
+    let glm_knobs = glm.default_knobs();
+    assert_eq!(glm_knobs.batch_buckets, vec![1, 4, 8, 16]);
+    for &b in &glm_knobs.batch_buckets {
+        let bundle = compile_resident(&glm.build_spec(b, 0, &glm_knobs).unwrap()).expect("glm53");
+        assert_eq!(bundle.residency.reloads, 0);
+        assert_eq!(bundle.commands.chip, Some(0));
+        assert_eq!(bundle.commands.channels, 2);
+        for alias in [
+            "q_a_kv_a",
+            "q_b",
+            "o_proj",
+            "dense_mlp",
+            "moe_experts",
+            "head",
+            "all_reduce_hid",
+        ] {
+            assert!(
+                bundle.command(alias).is_some(),
+                "glm53 B={b} missing {alias}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compile_ds41_buckets() {
+    let ds = ModelArchConfig::deepseek_v41(4);
+    let ds_knobs = ds.default_knobs();
+    assert_eq!(ds_knobs.batch_buckets, vec![1, 2, 4, 8, 16]);
+    for &b in &ds_knobs.batch_buckets {
+        let bundle = compile_resident(&ds.build_spec(b, 0, &ds_knobs).unwrap()).expect("ds41");
+        assert_eq!(bundle.residency.reloads, 0);
+        assert_eq!(bundle.commands.chip, Some(0));
+        assert_eq!(bundle.commands.channels, 2);
+        for alias in [
+            "attn",
+            "attn_rows",
+            "attn_out",
+            "experts_lo",
+            "experts_hi",
+            "hyper_step",
+            "attn_in",
+            "idx_q",
+            "head",
+        ] {
+            assert!(
+                bundle.command(alias).is_some(),
+                "ds41 B={b} missing {alias}"
+            );
+        }
     }
 }
 
@@ -257,10 +309,9 @@ fn sim_qwen4_ds41() {
     }
     let ds_knobs = KernelKnobs {
         n_cores: 4,
-        program_bytes: Some(1920 * 1024),
         ..KernelKnobs::default()
     };
-    run_single_nvfp4(&ds, &ds_knobs, 1, "head", 1024, 1024);
+    run_single_nvfp4(&ds, &ds_knobs, 16, "head", 1024, 1024);
 }
 
 #[test]

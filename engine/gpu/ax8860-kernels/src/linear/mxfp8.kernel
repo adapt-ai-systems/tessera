@@ -74,15 +74,14 @@ def matmul_mxfp8(out, a, w, scales, batch, inputs, outputs, joined, buffers, sum
     }
 }
 
-# Single 128-output MXFP8 product using 768-input conv passes (`w` and `s` already in OCM).
-def product_mxfp8_128(out, x, w, s, batch, inputs, unit) {
+# Single 128-output MXFP8 product with knobbed conv pass width.
+def product_mxfp8_pass(out, x, w, s, batch, inputs, pass_in, unit) {
     let sum_rows = div_ceil(batch, 8) * 8
-    let most = 768
-    let passes = div_ceil(inputs, most)
+    let passes = div_ceil(inputs, pass_in)
     buffer sums fp32[sum_rows, 128]
     for pass in 0..passes {
-        let from = most * pass
-        let size = min(most, inputs - from)
+        let from = pass_in * pass
+        let size = min(pass_in, inputs - from)
         params = dau.add_zeros(s[from / 16..+size / 16, :])
         let xs = x[:, from..+size]
         let ws = w[:, from..+size]
@@ -99,4 +98,9 @@ def product_mxfp8_128(out, x, w, s, batch, inputs, unit) {
             out[:] = conv.mxfp8.last(xs, ws, params, sums) on conv[unit]
         }
     }
+}
+
+# Single 128-output MXFP8 product using 768-input conv passes.
+def product_mxfp8_128(out, x, w, s, batch, inputs, unit) {
+    product_mxfp8_pass(out, x, w, s, batch, inputs, 768, unit)
 }

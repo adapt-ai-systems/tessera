@@ -20,6 +20,59 @@ fn encode_addr(phy: u64) -> [u32; 2] {
     [q as u32, (q >> 32) as u32]
 }
 
+fn bf16_to_f32(b: u16) -> f32 {
+    f32::from_bits(u32::from(b) << 16)
+}
+
+fn rel_rms(got: &[f32], want: &[f32]) -> f32 {
+    let (mut num, mut den) = (0.0f64, 0.0f64);
+    for (&g, &w) in got.iter().zip(want) {
+        let d = f64::from(g - w);
+        num += d * d;
+        den += f64::from(w) * f64::from(w);
+    }
+    (num / den.max(1e-12)).sqrt() as f32
+}
+
+fn run_prim_sim(
+    prim: Primitive,
+    params: &[(&str, ParamValue)],
+    inputs: &[&[u8]],
+    out_len: usize,
+) -> Vec<u8> {
+    let m = compile_primitive(prim, params).expect("compile prim");
+    let axm = write_axmodel(&m).expect("axmodel");
+    let kernel = SimKernel::from_axmodel(&axm).expect("load axmodel");
+    let mut mem = Memory::starting_at(0x1000);
+    let alloc = |mem: &mut Memory, bytes: &[u8]| -> u64 {
+        let sz = bytes.len().max(64);
+        let (a, _) = mem.alloc(sz as u64, ADDRESS_UNIT, false).expect("alloc");
+        mem.write(a, &vec![0u8; sz]).expect("zero");
+        mem.write(a, bytes).expect("write");
+        a
+    };
+    let zero = alloc(&mut mem, &[0u8; 64]);
+    let in_addrs: Vec<u64> = inputs.iter().map(|b| alloc(&mut mem, b)).collect();
+    let out_a = alloc(&mut mem, &vec![0u8; out_len]);
+    let mut args = Vec::new();
+    let mut next_in = 0usize;
+    for reg in kernel.inputs() {
+        if reg.name.ends_with("_offset") || next_in >= in_addrs.len() {
+            args.push(zero);
+        } else {
+            args.push(in_addrs[next_in]);
+            next_in += 1;
+        }
+    }
+    for _ in kernel.outputs() {
+        args.push(out_a);
+    }
+    Chip::default().run(&kernel, &args, &mut mem).expect("run");
+    let mut out = vec![0u8; out_len];
+    mem.read(out_a, &mut out).expect("read out");
+    out
+}
+
 fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
     vals.iter()
         .flat_map(|&v| f32_to_bf16(v).to_le_bytes())
@@ -587,8 +640,218 @@ fn sim_knob_sweep() {
         knobs.tier_exp_joined = Some(joined as usize);
         knobs.up_buffers = up_bufs;
         knobs.attn_split_cores = split;
-        let bundle = compile_resident(&ds.build_spec(1, 0, &knobs).unwrap()).expect("sweep bundle");
+        knobs.attn_out_b_buffers = 4;
+        knobs.mxfp8_pass = 768;
+        let bundle = compile_resident(&ds.build_spec(16, 0, &knobs).unwrap()).expect("sweep B16");
         assert_eq!(bundle.residency.reloads, 0);
         assert!(bundle.command("attn_short").is_some());
+        assert!(bundle.command("attn_multi_slot").is_some());
     }
+}
+
+fn attn_head_ref(
+    q: &[f32],
+    kv: &[f32],
+    mask: &[f32],
+    sink: Option<f32>,
+    w: usize,
+    sc: f32,
+) -> Vec<f32> {
+    let ctx = mask.len();
+    let mut scores = vec![0.0f32; ctx];
+    let mut top = sink.unwrap_or(f32::NEG_INFINITY);
+    for t in 0..ctx {
+        let mut dot = 0.0f32;
+        for d in 0..w {
+            dot += bf16_to_f32(f32_to_bf16(q[d])) * bf16_to_f32(f32_to_bf16(kv[t * w + d]));
+        }
+        scores[t] = dot * sc + mask[t];
+        top = top.max(scores[t]);
+    }
+    let mut denom = sink.map_or(0.0f32, |s| (s - top).exp());
+    let mut acc = vec![0.0f32; w];
+    for t in 0..ctx {
+        let p = (scores[t] - top).exp();
+        denom += p;
+        for d in 0..w {
+            acc[d] += p * bf16_to_f32(f32_to_bf16(kv[t * w + d]));
+        }
+    }
+    for v in &mut acc {
+        *v /= denom;
+    }
+    acc
+}
+
+fn decode_bf16(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| bf16_to_f32(u16::from_le_bytes(c)))
+        .collect()
+}
+
+#[test]
+fn sim_hillclimb_prims() {
+    let (slots, heads, w, win, sel, tot) = (4usize, 4usize, 128usize, 128usize, 128usize, 256usize);
+    let ctx = win + sel;
+    let scale = 1.0 / (w as f32).sqrt();
+    let val = |i: usize| ((i as f32) * 0.13).sin() * 0.35;
+    let q_f: Vec<f32> = (0..slots * heads * w).map(|i| val(i + 1)).collect();
+    let sink_f: Vec<f32> = (0..heads).map(|h| -0.5 + 0.3 * h as f32).collect();
+    let (mut rec_b, mut old_b, mut ord_b, mut msk_b) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut want = vec![0.0f32; slots * heads * w];
+    for sl in 0..slots {
+        let rec_f: Vec<f32> = (0..win * w).map(|i| val(sl * 997 + i + 3)).collect();
+        let old_f: Vec<f32> = (0..tot * w).map(|i| val(sl * 503 + i + 7)).collect();
+        let ord_i: Vec<i32> = (0..sel).map(|i| ((sl * 29 + i * 3) % tot) as i32).collect();
+        let msk_f: Vec<f32> = (0..ctx)
+            .map(|t| {
+                if t < win - sl * 16 || t >= win + sl * 16 {
+                    0.0
+                } else {
+                    -1e9
+                }
+            })
+            .collect();
+        let mut kv = vec![0.0f32; ctx * w];
+        kv[..win * w].copy_from_slice(&rec_f);
+        for (i, &idx) in ord_i.iter().enumerate() {
+            kv[(win + i) * w..(win + i + 1) * w]
+                .copy_from_slice(&old_f[idx as usize * w..(idx as usize + 1) * w]);
+        }
+        for (h, &sk) in sink_f.iter().enumerate() {
+            let at = (sl * heads + h) * w;
+            let r = attn_head_ref(&q_f[at..at + w], &kv, &msk_f, Some(sk), w, scale);
+            want[at..at + w].copy_from_slice(&r);
+        }
+        rec_b.push(bf16_bytes(&rec_f));
+        old_b.push(bf16_bytes(&old_f));
+        ord_b.push(
+            ord_i
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        msk_b.push(
+            msk_f
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+    }
+    let q_b = bf16_bytes(&q_f);
+    let sink_b: Vec<u8> = sink_f.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let sc_b = scale.to_le_bytes().to_vec();
+    let mut in_refs: Vec<&[u8]> = vec![&q_b];
+    for sl in 0..slots {
+        in_refs.extend([
+            rec_b[sl].as_slice(),
+            old_b[sl].as_slice(),
+            ord_b[sl].as_slice(),
+            msk_b[sl].as_slice(),
+        ]);
+    }
+    in_refs.extend([sink_b.as_slice(), sc_b.as_slice()]);
+    let out_b = run_prim_sim(
+        Primitive::MultiSlotAttentionBf16,
+        &[
+            ("n_cores", 4u32.into()),
+            ("slots", (slots as u32).into()),
+            ("heads", (heads as u32).into()),
+            ("width", (w as u32).into()),
+            ("window", (win as u32).into()),
+            ("selected", (sel as u32).into()),
+            ("total", (tot as u32).into()),
+            ("kv_tile", 128u32.into()),
+            ("q_tile", 128u32.into()),
+            ("slot_buffers", 1u32.into()),
+        ],
+        &in_refs,
+        slots * heads * w * 2,
+    );
+    let err = rel_rms(&decode_bf16(&out_b), &want);
+    assert!(err < 0.003, "multi_slot rel_rms={err}");
+
+    let w4a8_out = run_prim_sim(
+        Primitive::ProductW4a8,
+        &[
+            ("n_cores", 4u32.into()),
+            ("batch", 16u32.into()),
+            ("inputs", 512u32.into()),
+            ("outputs", 512u32.into()),
+            ("pass_in", 512u32.into()),
+            ("w_buffers", 2u32.into()),
+        ],
+        &[
+            &vec![2u8; 16 * 512],
+            &vec![0x11u8; 512 * 256],
+            &vec![0x38u8; 16 * 128],
+        ],
+        16 * 512 * 2,
+    );
+    assert!(w4a8_out.iter().any(|&b| b != 0));
+    let w4a8_m = compile_primitive(
+        Primitive::ProductW4a8,
+        &[
+            ("n_cores", 4u32.into()),
+            ("batch", 128u32.into()),
+            ("inputs", 5120u32.into()),
+            ("outputs", 5120u32.into()),
+        ],
+    )
+    .expect("w4a8 B128");
+    assert!(
+        simulate(&write_axmodel(&w4a8_m).unwrap(), &Costs::AX8860P)
+            .unwrap()
+            .total
+            > 0.0
+    );
+
+    let (pb, pctx) = (8usize, 512usize);
+    let pq: Vec<f32> = (0..pb * heads * w).map(|i| val(i + 5)).collect();
+    let pc: Vec<f32> = (0..pctx * w).map(|i| val(i + 11)).collect();
+    let pm: Vec<f32> = (0..pb * pctx)
+        .map(|i| {
+            if (i % pctx) <= (i / pctx) + 64 {
+                0.0
+            } else {
+                -1e9
+            }
+        })
+        .collect();
+    let (pq_b, pc_b) = (bf16_bytes(&pq), bf16_bytes(&pc));
+    let pm_b: Vec<u8> = pm.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let pout_b = run_prim_sim(
+        Primitive::PrefillMlaBf16,
+        &[
+            ("n_cores", 4u32.into()),
+            ("batch", (pb as u32).into()),
+            ("heads", (heads as u32).into()),
+            ("width", (w as u32).into()),
+            ("context", (pctx as u32).into()),
+            ("q_tile", 256u32.into()),
+        ],
+        &[&pq_b, &pc_b, &pm_b, &sink_b, &sc_b],
+        pb * heads * w * 2,
+    );
+    let mut pwant = vec![0.0f32; pb * heads * w];
+    for r in 0..pb {
+        for h in 0..heads {
+            let at = (r * heads + h) * w;
+            let res = attn_head_ref(
+                &pq[at..at + w],
+                &pc,
+                &pm[r * pctx..(r + 1) * pctx],
+                None,
+                w,
+                scale,
+            );
+            pwant[at..at + w].copy_from_slice(&res);
+        }
+    }
+    let perr = rel_rms(&decode_bf16(&pout_b), &pwant);
+    assert!(perr < 0.003, "prefill_mla rel_rms={perr}");
 }

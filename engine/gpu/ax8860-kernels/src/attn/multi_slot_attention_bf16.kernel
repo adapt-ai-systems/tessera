@@ -1,0 +1,139 @@
+# Batched multi-slot sparse attention with sink.
+kernel multi_slot_attention_bf16
+
+param n_cores = 4 in [1, 2, 4]
+param slots = 4 in [4, 8, 16]
+param heads = 16 in 4..=128 step 4
+param width = 512 in 64..=1024 step 64
+param window = 512 in 0..=8192 step 128
+param selected = 0 in 0..=8192 step 128
+param total = 65536 in 1..=1048576
+param kv_tile = 128 in [64, 128]
+param q_tile = 384 in [128, 256, 384]
+param slot_buffers = 1 in [1, 2]
+
+cores n_cores
+
+let context = window + selected
+let own_slots = slots / cores
+let sbufs = min(slot_buffers, own_slots)
+let wide = div_ceil(width, 128) * 128
+let q_parts = div_ceil(width, q_tile)
+let c_parts = div_ceil(context, q_tile)
+assert context > 0, "there are no cache rows"
+assert slots % cores == 0, "slots must be a multiple of cores"
+assert window % kv_tile == 0, "window must be a multiple of kv_tile"
+assert selected % kv_tile == 0, "selected must be a multiple of kv_tile"
+
+input q bf16[slots, heads * width]
+for sl in 0..slots {
+    input recent[sl] bf16[max(window, 1), width]
+    input older[sl] bf16[total, width]
+    input order[sl] s32[max(selected, 8)]
+    input mask[sl] fp32[1, context]
+}
+input sink fp32[heads, 1]
+input scale fp32[1]
+output out bf16[slots, heads * width]
+
+const unity = conv.scale(1.0)
+const identity = conv.identity(64)
+const exp2_table = teng.exp2_table()
+const log2e = teng.fp32(1.4426950408889634)
+
+segment {
+    one = load unity
+    eye = load identity
+    exp2 = load exp2_table
+    to_exp2 = load log2e
+    factor = load scale
+    limit = load sink on sdma[1]
+
+    buffer queries[sbufs] bf16[heads, width]
+    buffer seen[sbufs] fp32[heads, context]
+    buffer raw[sbufs * q_parts] fp32[heads, context]
+    buffer columns[sbufs] bf16[wide, context]
+    buffer kv[sbufs] bf16[context, width]
+    buffer shares[sbufs] bf16[heads, context]
+    buffer total_w[sbufs] fp32[heads, 1]
+    buffer sums[sbufs * c_parts] fp32[heads, wide]
+    buffer rate[sbufs] fp32[heads, 1]
+    buffer y[own_slots] bf16[heads, width]
+
+    for m in 0..own_slots {
+        let sl = core * own_slots + m
+        let sb = m % sbufs
+        for h in 0..heads {
+            queries[sb][h..+1, :] = load q[sl..+1, h * width..+width] on sdma[h % 2]
+            seen[sb][h..+1, :] = load mask[sl] on sdma[h % 2]
+        }
+
+        for t in 0..context / kv_tile {
+            let to = t * kv_tile..+kv_tile
+            if t * kv_tile < window {
+                kv[sb][to, :] = load recent[sl][t * kv_tile..+kv_tile, :] on sdma[t % 2]
+            }
+            if t * kv_tile >= window {
+                let far = t * kv_tile - window
+                let half_tile = kv_tile / 2
+                for half in 0..2 {
+                    list = load order[sl][far + half_tile * half..+half_tile] on sdma[half]
+                    kv[sb][t * kv_tile + half_tile * half..+half_tile, :] = load older[sl][list, :] on sdma[half]
+                }
+            }
+            for part in 0..q_parts {
+                let of = q_tile * part..min(q_tile * part + q_tile, width)
+                raw[sb * q_parts + part][:, to] = conv.bf16(queries[sb][:, of], kv[sb][to, of], one) on conv[(t * q_parts + part) % 4]
+            }
+            for c in 0..width / 64 {
+                columns[sb][c * 64..+64, to] = conv.bf16(eye[..64, :], kv[sb][to, c * 64..+64], one) on conv[(t + c) % 4]
+            }
+        }
+
+        for g in 0..div_ceil(heads, 8) {
+            let at = g * 8..min(g * 8 + 8, heads)
+            let n = min(8, heads - g * 8)
+            let unit = g % 4
+            buffer s fp32[n, context]
+            buffer row_top fp32[n, 1]
+            buffer top fp32[n, 1]
+            buffer d fp32[n, context]
+            buffer p fp32[n, context]
+            buffer p_sum fp32[n, 1]
+            buffer sink_d fp32[n, 1]
+            buffer sink_w fp32[n, 1]
+            for part in 1..q_parts {
+                raw[sb * q_parts][at, :] = teng.add(raw[sb * q_parts][at, :], raw[sb * q_parts + part][at, :]) on teng[unit]
+            }
+            s[:] = teng.mul_add(raw[sb * q_parts][at, :], factor, seen[sb][at, :]) on teng[unit]
+            row_top[:] = teng.row_max(s) on teng[unit]
+            top[:] = teng.max(row_top, limit[at, :]) on teng[unit]
+            d[:] = teng.sub(s, top) on teng[unit]
+            p[:] = teng.exp2(exp2, d, to_exp2) on teng[unit]
+            p_sum[:] = teng.sum(p) on teng[unit]
+            sink_d[:] = teng.sub(limit[at, :], top) on teng[unit]
+            sink_w[:] = teng.exp2(exp2, sink_d, to_exp2) on teng[unit]
+            total_w[sb][at, :] = teng.add(p_sum, sink_w) on teng[unit]
+            shares[sb][at, :] = teng.exp2(exp2, d, to_exp2) on teng[unit]
+        }
+
+        for c in 0..wide / 128 {
+            for part in 0..c_parts {
+                let of = q_tile * part..min(q_tile * part + q_tile, context)
+                sums[sb * c_parts + part][:, c * 128..+128] = conv.bf16(shares[sb][:, of], columns[sb][c * 128..+128, of], one) on conv[(c + part) % 4]
+            }
+        }
+
+        for h in 0..4 {
+            let at = h * heads / 4..+heads / 4
+            for part in 1..c_parts {
+                sums[sb * c_parts][at, ..width] = teng.add(sums[sb * c_parts][at, ..width], sums[sb * c_parts + part][at, ..width]) on teng[h]
+            }
+            rate[sb][at, :] = teng.reciprocal(total_w[sb][at, :]) on teng[h]
+            y[m][at, :] = teng.mul(sums[sb * c_parts][at, ..width], rate[sb][at, :]) on teng[h]
+        }
+        for h in 0..heads {
+            out[sl..+1, h * width..+width] = store y[m][h..+1, :] on sdma[h % 2]
+        }
+    }
+}

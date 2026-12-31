@@ -654,6 +654,21 @@ impl ModelArchConfig {
                     .param("split_cores", u32::from(knobs.attn_split_cores)),
             );
         }
+        if matches!(batch, 4 | 8 | 16) && batch.is_multiple_of(knobs.n_cores) {
+            spec.push(
+                CommandSpec::new("attn_multi_slot", Primitive::MultiSlotAttentionBf16)
+                    .param("n_cores", knobs.n_cores)
+                    .param("slots", batch)
+                    .param("heads", mla.heads)
+                    .param("width", mla.kv_dim)
+                    .param("window", mla.window)
+                    .param("selected", mla.selected)
+                    .param("total", mla.total)
+                    .param("kv_tile", knobs.attn_kv_tile)
+                    .param("q_tile", knobs.attn_q_tile)
+                    .param("slot_buffers", knobs.attn_slot_buffers),
+            );
+        }
         let mut attn_out = CommandSpec::new("attn_out", Primitive::AttentionOutMxfp8)
             .param("n_cores", knobs.n_cores)
             .param("batch", batch)
@@ -664,6 +679,8 @@ impl ModelArchConfig {
             .param("rank_of_group", mla.o_rank)
             .param("outputs", self.hidden)
             .param("a_buffers", knobs.attn_out_buffers)
+            .param("b_buffers", knobs.attn_out_b_buffers)
+            .param("mxfp8_pass", knobs.mxfp8_pass)
             .param("early", knobs.attn_out_early)
             .param("rounds", rounds);
         if rounds > 0 {

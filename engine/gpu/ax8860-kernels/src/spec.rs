@@ -85,12 +85,19 @@ pub struct KernelKnobs {
     pub split_experts_most: u32,
     pub param_buffers: u32,
     pub attn_split_cores: bool,
+    pub attn_kv_tile: u32,
+    pub attn_q_tile: u32,
+    pub attn_slot_buffers: u32,
     pub short_window: u32,
     pub short_selected: u32,
     pub attn_out_buffers: u32,
+    pub attn_out_b_buffers: u32,
+    pub mxfp8_pass: u32,
     pub attn_out_early: u32,
     pub attn_in_early: u32,
     pub mxfp8_sum_buffers: u32,
+    pub w4a8_pass_in: u32,
+    pub w4a8_buffers: u32,
     pub ddr_pad_bytes: usize,
     pub tier_exp_lo: Option<usize>,
     pub tier_exp_hi: Option<usize>,
@@ -121,12 +128,19 @@ impl Default for KernelKnobs {
             split_experts_most: 8,
             param_buffers: 16,
             attn_split_cores: true,
+            attn_kv_tile: 128,
+            attn_q_tile: 384,
+            attn_slot_buffers: 1,
             short_window: 256,
             short_selected: 256,
             attn_out_buffers: 2,
+            attn_out_b_buffers: 10,
+            mxfp8_pass: 768,
             attn_out_early: 4,
             attn_in_early: 8,
             mxfp8_sum_buffers: 4,
+            w4a8_pass_in: 1024,
+            w4a8_buffers: 2,
             ddr_pad_bytes: 256,
             tier_exp_lo: None,
             tier_exp_hi: None,
@@ -144,90 +158,62 @@ fn valid_split_joined(j: usize) -> bool {
     matches!(j, 1 | 2 | 4 | 5 | 8 | 10 | 20 | 40)
 }
 
+macro_rules! apply_knobs {
+    ($get:expr, $out:expr; $( $field:ident : $kind:ident ),* $(,)?) => {
+        $(
+            if let Some(v) = ($get)(stringify!($field)) {
+                apply_knobs!(@set $out.$field, $kind, v);
+            }
+        )*
+    };
+    (@set $dst:expr, u32, $v:expr) => { $dst = $v as u32; };
+    (@set $dst:expr, u64, $v:expr) => { $dst = $v; };
+    (@set $dst:expr, usize, $v:expr) => { $dst = $v as usize; };
+    (@set $dst:expr, bool, $v:expr) => { $dst = $v != 0; };
+    (@set $dst:expr, opt_u32, $v:expr) => { $dst = Some($v as u32); };
+    (@set $dst:expr, opt_usize, $v:expr) => { $dst = Some($v as usize); };
+}
+
 impl KernelKnobs {
     /// Builds `KernelKnobs` from a standard Tessera knob lookup closure.
     pub fn from_lookup(get: impl Fn(&str) -> Option<u64>) -> Result<Self, String> {
         let mut out = Self::default();
-        if let Some(v) = get("n_cores") {
-            out.n_cores = v as u32;
-        }
-        if let Some(v) = get("buffers") {
-            out.buffers = v as u32;
-        }
-        if let Some(v) = get("up_buffers") {
-            out.up_buffers = v as u32;
-        }
-        if let Some(v) = get("down_buffers") {
-            out.down_buffers = v as u32;
-        }
-        if let Some(v) = get("c2c_channels") {
-            out.c2c_channels = v as u32;
-        }
-        if let Some(v) = get("program_bytes") {
-            out.program_bytes = Some(v as u32);
-        }
-        if let Some(v) = get("compressed") {
-            out.compressed = v != 0;
-        }
-        if let Some(v) = get("command_group") {
-            out.command_group = Some(v as u32);
-        }
-        if let Some(v) = get("joined") {
-            out.joined = v as u32;
-        }
-        if let Some(v) = get("split_experts_apart") {
-            out.split_experts_apart = v != 0;
-        }
-        if let Some(v) = get("split_experts_most") {
-            out.split_experts_most = v as u32;
-        }
-        if let Some(v) = get("param_buffers") {
-            out.param_buffers = v as u32;
-        }
-        if let Some(v) = get("attn_split_cores") {
-            out.attn_split_cores = v != 0;
-        }
-        if let Some(v) = get("short_window") {
-            out.short_window = v as u32;
-        }
-        if let Some(v) = get("short_selected") {
-            out.short_selected = v as u32;
-        }
-        if let Some(v) = get("attn_out_buffers") {
-            out.attn_out_buffers = v as u32;
-        }
-        if let Some(v) = get("attn_out_early") {
-            out.attn_out_early = v as u32;
-        }
-        if let Some(v) = get("attn_in_early") {
-            out.attn_in_early = v as u32;
-        }
-        if let Some(v) = get("mxfp8_sum_buffers") {
-            out.mxfp8_sum_buffers = v as u32;
-        }
-        if let Some(v) = get("ddr_pad_bytes") {
-            out.ddr_pad_bytes = v as usize;
-        }
-        if let Some(v) = get("tier_exp_lo") {
-            out.tier_exp_lo = Some(v as usize);
-        }
-        if let Some(v) = get("tier_exp_hi") {
-            out.tier_exp_hi = Some(v as usize);
-        }
-        if let Some(v) = get("tier_exp_joined") {
-            out.tier_exp_joined = Some(v as usize);
-        }
-        if let Some(v) = get("prefill_chunk_rows") {
-            out.prefill_chunk_rows = v as usize;
-        }
-        if let Some(v) = get("resident_refresh_secs") {
-            out.resident_refresh_secs = v;
-        }
-        if let Some(v) = get("engram_ram_cache") {
-            out.engram_ram_cache = v != 0;
-        }
-        if let Some(v) = get("engram_cache_mib") {
-            out.engram_cache_mib = Some(v as usize);
+        apply_knobs! {
+            get, out;
+            n_cores: u32,
+            buffers: u32,
+            up_buffers: u32,
+            down_buffers: u32,
+            c2c_channels: u32,
+            program_bytes: opt_u32,
+            compressed: bool,
+            command_group: opt_u32,
+            joined: u32,
+            split_experts_apart: bool,
+            split_experts_most: u32,
+            param_buffers: u32,
+            attn_split_cores: bool,
+            attn_kv_tile: u32,
+            attn_q_tile: u32,
+            attn_slot_buffers: u32,
+            short_window: u32,
+            short_selected: u32,
+            attn_out_buffers: u32,
+            attn_out_b_buffers: u32,
+            mxfp8_pass: u32,
+            attn_out_early: u32,
+            attn_in_early: u32,
+            mxfp8_sum_buffers: u32,
+            w4a8_pass_in: u32,
+            w4a8_buffers: u32,
+            ddr_pad_bytes: usize,
+            tier_exp_lo: opt_usize,
+            tier_exp_hi: opt_usize,
+            tier_exp_joined: opt_usize,
+            prefill_chunk_rows: usize,
+            resident_refresh_secs: u64,
+            engram_ram_cache: bool,
+            engram_cache_mib: opt_usize,
         }
         out.validate()?;
         Ok(out)
@@ -289,8 +275,22 @@ impl KernelKnobs {
                 self.split_experts_most
             ));
         }
-        if self.param_buffers == 0 || self.attn_out_buffers == 0 || self.mxfp8_sum_buffers == 0 {
+        if self.param_buffers == 0
+            || self.attn_out_buffers == 0
+            || self.attn_out_b_buffers == 0
+            || self.mxfp8_sum_buffers == 0
+            || self.w4a8_buffers == 0
+        {
             return Err("kernel buffer depths must be positive".into());
+        }
+        if !matches!(self.attn_kv_tile, 64 | 128) || !matches!(self.attn_q_tile, 128 | 256 | 384) {
+            return Err("invalid attention tile knob".into());
+        }
+        if !matches!(self.attn_slot_buffers, 1 | 2) {
+            return Err("attn_slot_buffers must be 1 or 2".into());
+        }
+        if !matches!(self.mxfp8_pass, 512 | 768) || !matches!(self.w4a8_pass_in, 512 | 1024) {
+            return Err("invalid matmul pass width knob".into());
         }
         if self.attn_in_early == 0 {
             return Err("attn_in_early must be positive".into());
@@ -352,12 +352,19 @@ impl KernelKnobs {
         h.write_u32(self.split_experts_most);
         h.write_u32(self.param_buffers);
         h.write_bool(self.attn_split_cores);
+        h.write_u32(self.attn_kv_tile);
+        h.write_u32(self.attn_q_tile);
+        h.write_u32(self.attn_slot_buffers);
         h.write_u32(self.short_window);
         h.write_u32(self.short_selected);
         h.write_u32(self.attn_out_buffers);
+        h.write_u32(self.attn_out_b_buffers);
+        h.write_u32(self.mxfp8_pass);
         h.write_u32(self.attn_out_early);
         h.write_u32(self.attn_in_early);
         h.write_u32(self.mxfp8_sum_buffers);
+        h.write_u32(self.w4a8_pass_in);
+        h.write_u32(self.w4a8_buffers);
         h.write_u64(self.ddr_pad_bytes as u64);
         h.write_opt_usize(self.tier_exp_lo);
         h.write_opt_usize(self.tier_exp_hi);

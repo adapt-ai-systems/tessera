@@ -1,0 +1,54 @@
+# Batched W4A8-g128 matmul for high-throughput prefill.
+kernel product_w4a8
+
+param n_cores = 4 in [1, 4]
+param batch = 128 in 1..=1024
+param inputs = 5120 in 512..=1048576 step 512
+param outputs = 5120 in 512..=1048576 step 512
+param pass_in = 1024 in [512, 1024]
+param w_buffers = 2 in 1..=8
+
+cores n_cores
+let own_out = outputs / cores / 128
+let passes = inputs / pass_in
+let wbufs = min(w_buffers, own_out)
+let sum_rows = div_ceil(batch, 8) * 8
+
+input x s8[batch, inputs]
+input w s4[outputs, inputs]
+input scales u8[outputs / 128, inputs / 128, 128]
+output y bf16[batch, outputs]
+
+segment {
+    xs = load x
+    buffer wb[wbufs] s4[128, inputs]
+    buffer sb[wbufs] u8[inputs / 128, 128]
+    buffer yb[own_out] bf16[batch, 128]
+    buffer sums[min(4, own_out)] fp32[sum_rows, 128]
+    for p in 0..own_out {
+        let slot = p % wbufs
+        let fp = core * own_out + p
+        wb[slot][:] = load w[fp * 128..+128, :] on sdma[p % 2]
+        sb[slot][:] = load scales[fp] on sdma[p % 2]
+        let unit = p % 4
+        for pass in 0..passes {
+            let of = pass_in * pass..+pass_in
+            ps = dau.add_zeros(sb[slot][pass * (pass_in / 128)..+(pass_in / 128), :])
+            if passes == 1 {
+                yb[p][:] = conv.s8_g128_fp8(xs[:, of], wb[slot][:, of], ps) on conv[unit]
+            }
+            if passes > 1 && pass == 0 {
+                sums[p % 4][:] = conv.s8_g128_fp8.first(xs[:, of], wb[slot][:, of], ps) on conv[unit]
+            }
+            if pass > 0 && pass < passes - 1 {
+                sums[p % 4][:] = conv.s8_g128_fp8.middle(xs[:, of], wb[slot][:, of], ps) on conv[unit]
+            }
+            if passes > 1 && pass == passes - 1 {
+                yb[p][:] = conv.s8_g128_fp8.last(xs[:, of], wb[slot][:, of], ps, sums[p % 4]) on conv[unit]
+            }
+        }
+    }
+    for p in 0..own_out {
+        y[:, (core * own_out + p) * 128..+128] = store yb[p] on sdma[p % 2]
+    }
+}

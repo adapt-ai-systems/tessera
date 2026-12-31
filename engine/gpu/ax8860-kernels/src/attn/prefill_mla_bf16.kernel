@@ -1,0 +1,98 @@
+# Causal chunked multi-head latent attention for prefill.
+kernel prefill_mla_bf16
+
+param n_cores = 4 in [1, 4]
+param batch = 32 in 8..=128 step 8
+param heads = 16 in 4..=128 step 4
+param width = 512 in 64..=1024 step 64
+param context = 512 in 512..=4096 step 512
+param kv_tile = 128 in [64, 128]
+param q_tile = 384 in [128, 256, 384]
+
+cores n_cores
+let own_heads = heads / cores
+let rows = own_heads * batch
+let wide = div_ceil(width, 128) * 128
+let q_parts = div_ceil(width, q_tile)
+let c_parts = div_ceil(context, q_tile)
+
+input q bf16[batch, heads * width]
+input cache bf16[context, width]
+input mask fp32[batch, context]
+input sink fp32[heads, 1]
+input scale fp32[1]
+output out bf16[batch, heads * width]
+
+const unity = conv.scale(1.0)
+const identity = conv.identity(64)
+const exp2_table = teng.exp2_table()
+const log2e = teng.fp32(1.4426950408889634)
+
+segment {
+    one = load unity
+    eye = load identity
+    exp2 = load exp2_table
+    to_exp2 = load log2e
+    factor = load scale
+    limit = load sink[core * own_heads..+own_heads, :] on sdma[1]
+    buffer queries bf16[rows, width]
+    buffer seen fp32[rows, context]
+    for h in 0..own_heads {
+        let at = h * batch..+batch
+        queries[at, :] = load q[:, (core * own_heads + h) * width..+width] on sdma[h % 2]
+        seen[at, :] = load mask on sdma[h % 2]
+    }
+    buffer raw[q_parts] fp32[rows, context]
+    buffer columns bf16[wide, context]
+    buffer kv bf16[context, width]
+    for t in 0..context / kv_tile {
+        let to = t * kv_tile..+kv_tile
+        kv[to, :] = load cache[to, :] on sdma[t % 2]
+        for part in 0..q_parts {
+            let of = q_tile * part..min(q_tile * part + q_tile, width)
+            raw[part][:, to] = conv.bf16(queries[:, of], kv[to, of], one) on conv[(t * q_parts + part) % 4]
+        }
+        for c in 0..width / 64 {
+            columns[c * 64..+64, to] = conv.bf16(eye[..64, :], kv[to, c * 64..+64], one) on conv[(t + c) % 4]
+        }
+    }
+    buffer shares bf16[rows, context]
+    buffer total_w fp32[rows, 1]
+    for g in 0..div_ceil(rows, 8) {
+        let at = g * 8..min(g * 8 + 8, rows)
+        let n = min(8, rows - g * 8)
+        let unit = g % 4
+        buffer s fp32[n, context]
+        buffer top fp32[n, 1]
+        buffer d fp32[n, context]
+        buffer p fp32[n, context]
+        for part in 1..q_parts {
+            raw[0][at, :] = teng.add(raw[0][at, :], raw[part][at, :]) on teng[unit]
+        }
+        s[:] = teng.mul_add(raw[0][at, :], factor, seen[at, :]) on teng[unit]
+        top[:] = teng.row_max(s) on teng[unit]
+        d[:] = teng.sub(s, top) on teng[unit]
+        p[:] = teng.exp2(exp2, d, to_exp2) on teng[unit]
+        total_w[at, :] = teng.sum(p) on teng[unit]
+        shares[at, :] = teng.exp2(exp2, d, to_exp2) on teng[unit]
+    }
+    buffer sums[c_parts] fp32[rows, wide]
+    for c in 0..wide / 128 {
+        for part in 0..c_parts {
+            let of = q_tile * part..min(q_tile * part + q_tile, context)
+            sums[part][:, c * 128..+128] = conv.bf16(shares[:, of], columns[c * 128..+128, of], one) on conv[(c + part) % 4]
+        }
+    }
+    buffer rate fp32[rows, 1]
+    buffer y[own_heads] bf16[batch, width]
+    for h in 0..own_heads {
+        let at = h * batch..+batch
+        let u = h % 4
+        for part in 1..c_parts {
+            sums[0][at, ..width] = teng.add(sums[0][at, ..width], sums[part][at, ..width]) on teng[u]
+        }
+        rate[at, :] = teng.reciprocal(total_w[at, :]) on teng[u]
+        y[h][:] = teng.mul(sums[0][at, ..width], rate[at, :]) on teng[u]
+        out[:, (core * own_heads + h) * width..+width] = store y[h] on sdma[h % 2]
+    }
+}

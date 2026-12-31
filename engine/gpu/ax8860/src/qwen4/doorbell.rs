@@ -38,12 +38,17 @@ pub(crate) const PLE_OUT_ROWS: usize = 10_240;
 
 /// Returns the embedded resident kernel source for Qwen4.
 pub(crate) fn resident_source() -> &'static str {
-    ax_tinyc::kernels::QWEN4_RESIDENT
+    tessera_ax8860_kernels::QWEN4_RESIDENT
+}
+
+/// Parses a resident kernel source with embedded includes.
+pub(crate) fn parse_resident(src: &str) -> Result<ax_tinyc::compile::Source, String> {
+    ax_tinyc::compile::Source::with_files(src, &tessera_ax8860_kernels::read_kernel)
 }
 
 /// Compiles kernel source and extracts its raw `.neu` payload.
 pub(crate) fn compile_neu(src: &str, defs: &[&str]) -> Result<Vec<u8>, String> {
-    let parsed = ax_tinyc::compile::Source::parse(src)?;
+    let parsed = parse_resident(src)?;
     let module = parsed.module(defs)?;
     let axmodel = ax_tinyc::asm::write_axmodel(&module)?;
     let span = ax_tinyc::axmodel::find_dot_neu_span(&axmodel)?;
@@ -159,7 +164,7 @@ pub(crate) struct CmdSet {
 
 impl CmdSet {
     pub(crate) fn from_source(source: &str, defs: &[&str]) -> Result<Self, String> {
-        let parsed = ax_tinyc::compile::Source::parse(source)?;
+        let parsed = parse_resident(source)?;
         let cmds = parsed.commands(defs)?;
         let opt = |name: &str| -> Option<CmdLayout> {
             cmds.commands

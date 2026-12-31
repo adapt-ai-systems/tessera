@@ -2623,11 +2623,18 @@ version = "0.1.0"
 name = "tessera-ax8860"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "open-ax8860-sim",
  "open-ax8860-tinyc",
  "serde_json",
+ "tessera-ax8860-kernels",
  "tessera-gpukit",
  "tessera-mem",
 ]
+
+[[package]]
+name = "tessera-ax8860-kernels"
+version = "0.1.0"
 
 [[package]]
 name = "tessera-ax8860-linear"

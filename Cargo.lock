@@ -2657,6 +2657,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-ax8860-experts"
+version = "0.1.0"
+dependencies = [
+ "tessera-ax8860-axk",
+ "tessera-ax8860-linear",
+ "tessera-ax8860-rows",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-lower",
+ "tessera-testkit",
+]
+
+[[package]]
 name = "tessera-ax8860-linear"
 version = "0.1.0"
 dependencies = [
@@ -4950,6 +4964,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-attention",
  "tessera-ax8860-attention",
+ "tessera-ax8860-experts",
  "tessera-ax8860-linear",
  "tessera-ax8860-rows",
  "tessera-cpu",

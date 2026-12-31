@@ -72,6 +72,11 @@ impl Program {
         self.exp2 = true;
     }
 
+    /// Reserves temporary register 1 for a norm.
+    pub fn reserve_temp(&mut self) {
+        self.temp(1);
+    }
+
     fn temp(&mut self, index: usize) -> usize {
         self.temps = self.temps.max(index + 1);
         self.inputs + index

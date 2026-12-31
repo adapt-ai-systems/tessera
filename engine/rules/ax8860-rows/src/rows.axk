@@ -21,8 +21,8 @@ param shapes = 0
 param fp32_results = 0 in [0, 1]
 # Stores the summed rows: 1 as bf16, 2 as fp32.
 param saves = 0 in [0, 1, 2]
-# 1 divides by the RMS. 2 also uses the last input. 3 is softmax.
-param norm = 0 in [0, 1, 2, 3]
+# 1 divides by the RMS. 2 also uses the last input. 3 is softmax. 4 is L2 clip.
+param norm = 0 in [0, 1, 2, 3, 4]
 # The register that the norm reads.
 param summed = 0
 # FP32 registers for each unit. They come after the inputs.
@@ -68,7 +68,7 @@ param k15 = 0
 
 cores n_cores
 assert rows >= cores, "each core must have a row"
-assert norm == 0 || norm == 3 || width % 16 == 0, "a norm needs full beats"
+assert norm == 0 || norm == 3 || norm == 4 || width % 16 == 0, "a norm needs full beats"
 
 # Rows in OCM start at full beats.
 let pad = div_ceil(width, 16) * 16
@@ -98,6 +98,8 @@ if saves == 2 {
 
 const exp2_table = teng.exp2_table()
 const silu_table = teng.silu_table()
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
 # Halves of the constants. A word cannot have all bits.
 const halves = sdma.words(
     k0 % half, k0 / half,
@@ -178,19 +180,50 @@ def step(left, op, d, qa, qb, qc, a, b, c, r, slot, unit, n, exp2, silu) {
     }
 }
 
-# rate = 1 / sqrt(mean(h^2) + eps) for each row
-def rate_of(rate, h, mean, eps, n, unit) {
+def sum_sq(dst, src, n, unit) {
     if n > 1 {
-        rate[:] = teng.sum_squares(h) on teng[unit]
+        dst[:] = teng.sum_squares(src) on teng[unit]
     } else {
         # A sum needs two rows.
         buffer parts fp32[2, 1]
-        parts[:] = teng.sum_squares(fp32[2, pad / 2] of h) on teng[unit]
-        rate[:] = teng.add(parts[..1, :], parts[1.., :]) on teng[unit]
+        parts[:] = teng.sum_squares(fp32[2, pad / 2] of src) on teng[unit]
+        dst[:] = teng.add(parts[..1, :], parts[1.., :]) on teng[unit]
     }
+}
+
+# rate = 1 / sqrt(mean(h^2) + eps) for each row
+def rate_of(rate, h, mean, eps, n, unit) {
+    sum_sq(rate, h, n, unit)
     rate[:] = teng.mul_add(rate, mean, eps) on teng[unit]
     rate[:] = teng.sqrt(rate) on teng[unit]
     rate[:] = teng.reciprocal(rate) on teng[unit]
+}
+
+# y = h * min(1, threshold / (sqrt(sum(h^2)) + eps)) for each row
+def l2_clip(y, p, h, threshold, eps, one, z0, n, unit) {
+    buffer rate fp32[n, 1]
+    if pad > width {
+        let full = width / 8 * 8
+        p[:, pad - 16..] = teng.min(z0, z0) on teng[unit]
+        if full > 0 {
+            p[:, ..full] = teng.mul(h[:, ..full], one) on teng[unit]
+        }
+        if width > full {
+            p[:, full..width] = teng.mul(h[:, full..width], one) on teng[unit]
+        }
+        sum_sq(rate, p, n, unit)
+    } else {
+        sum_sq(rate, h, n, unit)
+    }
+    rate[:] = teng.sqrt(rate) on teng[unit]
+    rate[:] = teng.add(rate, eps) on teng[unit]
+    rate[:] = teng.div(threshold, rate) on teng[unit]
+    rate[:] = teng.min(rate, one) on teng[unit]
+    if pad > width {
+        y[:] = teng.mul(p, rate) on teng[unit]
+    } else {
+        y[:] = teng.mul(h, rate) on teng[unit]
+    }
 }
 
 def weigh(y, p, h, top, total, exp2, log2_e, n, unit) {
@@ -241,7 +274,7 @@ def store_group(g, start, count, outs, sums) {
 }
 
 # A store reads `outs` and `sums`, so each group has its own.
-def run_groups(start, count, r, outs, sums, exp2, silu) {
+def run_groups(start, count, r, outs, sums, exp2, silu, one, z0) {
     let last = r[ahead * inputs + units * (temps + 1)]
     let values = fp32[group * pad, 1] of last
     if constants == 1 {
@@ -299,16 +332,21 @@ def run_groups(start, count, r, outs, sums, exp2, silu) {
                 let p = r[ahead * inputs + unit * (temps + 1) + 1][..n, :]
                 softmax(outs[g][..n, :], p, h, exp2, values[14..+1, :], values[15..+1, :], n, unit)
             } else {
-                buffer rate fp32[n, 1]
-                rate_of(rate, h, values[14..+1, :], values[15..+1, :], n, unit)
-                if norm == 1 {
-                    outs[g][..n, :] = teng.mul(h, rate) on teng[unit]
+                if norm == 4 {
+                    let p = r[ahead * inputs + unit * (temps + 1) + (pad > width)][..n, :]
+                    l2_clip(outs[g][..n, :], p, h, values[14..+1, :], values[15..+1, :], one, z0, n, unit)
                 } else {
-                    own[..n, :] = teng.mul(h, rate) on teng[unit]
-                    if shapes / (1 << 3 * (inputs - 1)) % 2 == 1 {
-                        outs[g][..n, :] = teng.mul(own[..n, :], (bf16[2 * group, pad] of r[inputs - 1])[..1, :]) on teng[unit]
+                    buffer rate fp32[n, 1]
+                    rate_of(rate, h, values[14..+1, :], values[15..+1, :], n, unit)
+                    if norm == 1 {
+                        outs[g][..n, :] = teng.mul(h, rate) on teng[unit]
                     } else {
-                        outs[g][..n, :] = teng.mul(own[..n, :], r[inputs - 1][..1, :]) on teng[unit]
+                        own[..n, :] = teng.mul(h, rate) on teng[unit]
+                        if shapes / (1 << 3 * (inputs - 1)) % 2 == 1 {
+                            outs[g][..n, :] = teng.mul(own[..n, :], (bf16[2 * group, pad] of r[inputs - 1])[..1, :]) on teng[unit]
+                        } else {
+                            outs[g][..n, :] = teng.mul(own[..n, :], r[inputs - 1][..1, :]) on teng[unit]
+                        }
                     }
                 }
             }
@@ -322,22 +360,32 @@ def run_groups(start, count, r, outs, sums, exp2, silu) {
     }
 }
 
+def with_clip(start, count, r, outs, sums, exp2, silu) {
+    if norm == 4 {
+        one = load unity32
+        z0 = load zero32
+        run_groups(start, count, r, outs, sums, exp2, silu, one, z0)
+    } else {
+        run_groups(start, count, r, outs, sums, exp2, silu, r, r)
+    }
+}
+
 def with_tables(start, count, r, outs, sums) {
     if tables == 0 {
-        run_groups(start, count, r, outs, sums, r, r)
+        with_clip(start, count, r, outs, sums, r, r)
     }
     if tables == 1 {
         exp2 = load exp2_table
-        run_groups(start, count, r, outs, sums, exp2, exp2)
+        with_clip(start, count, r, outs, sums, exp2, exp2)
     }
     if tables == 2 {
         silu = load silu_table
-        run_groups(start, count, r, outs, sums, silu, silu)
+        with_clip(start, count, r, outs, sums, silu, silu)
     }
     if tables == 3 {
         exp2 = load exp2_table
         silu = load silu_table
-        run_groups(start, count, r, outs, sums, exp2, silu)
+        with_clip(start, count, r, outs, sums, exp2, silu)
     }
 }
 

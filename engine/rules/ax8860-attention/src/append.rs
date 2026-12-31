@@ -2,7 +2,7 @@
 
 use tessera_ax8860_axk::{AxKernel, Axk, LACKS, is_bf16};
 use tessera_graph::Op;
-use tessera_lower::{Draft, Load, Ops, T, Term, Tree};
+use tessera_lower::{Draft, Load, Ops, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::including(
     include_str!("append.axk"),
@@ -10,6 +10,12 @@ static KERNEL: Axk = Axk::including(
 );
 /// Bytes of one OCM beat.
 const BEAT_BYTES: usize = 32;
+
+tessera_lower::knob_table! {
+    kernel "ax8860_append" as AppendTune;
+    // Most rows of one segment.
+    max_rows = u32::MAX as usize, knob 1..=u32::MAX as u64;
+}
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
@@ -43,7 +49,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("fp32_rows", usize::from(!is_bf16(x_form)?)),
         ("fp32_kept", usize::from(!is_bf16(form)?)),
     ];
-    let (text, _) = KERNEL.largest(&params, "rows", batch)?;
+    let tune = AppendTune::at(&tree.knobs, plan_target(tree, batch));
+    let (text, _) = KERNEL.largest(&params, "rows", batch.min(tune.max_rows()))?;
     let load = Load {
         flight: BEAT_BYTES as f64,
         reads: vec![x_form.bytes(len) as f64, (8 * batch) as f64],

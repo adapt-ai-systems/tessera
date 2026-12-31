@@ -5,7 +5,7 @@ use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::{Pairs, Stage};
 use tessera_kernels::rope::fused_norm;
 use tessera_lower::form::{Load as Stored, plain};
-use tessera_lower::{Draft, Load, Ops, T, Tree, sites};
+use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target, sites};
 
 static KERNEL: Axk = Axk::including(
     include_str!("rope.axk"),
@@ -20,6 +20,16 @@ const EXACT_BITS: i32 = 14;
 const LOW_BITS: u32 = (1 << 9) - 1;
 /// Bytes of one OCM beat.
 const BEAT_BYTES: usize = 32;
+/// Cores of the chip. Each needs a row.
+const CORES: usize = 4;
+
+tessera_lower::knob_table! {
+    kernel "ax8860_rope" as RopeTune;
+    // Most rows of one segment on a core.
+    max_rows = u32::MAX as usize, knob 1..=u32::MAX as u64;
+    // Rows that pay for the launch of 4 cores.
+    core_rows = 4, knob 4..=u32::MAX as u64;
+}
 
 /// Turns of each digit: exact parts, then rests.
 fn turn_words(theta: f32, width: usize, turned: usize) -> Vec<i32> {
@@ -76,7 +86,8 @@ fn draft(tree: &Tree, at: T, site: &sites::Stage, x: T, norm: Option<Norm>) -> O
             reads.push(w_form);
         }
     }
-    let cores = if batch < 4 { 1 } else { 4 };
+    let tune = RopeTune::at(&tree.knobs, plan_target(tree, batch));
+    let cores = if batch < tune.core_rows() { 1 } else { CORES };
     let params = [
         ("n_cores", cores),
         ("batch", batch),
@@ -88,7 +99,8 @@ fn draft(tree: &Tree, at: T, site: &sites::Stage, x: T, norm: Option<Norm>) -> O
         ("weighted", from.len() - 2),
         ("fp32_weight", fp32_weight),
     ];
-    let (text, _) = KERNEL.largest_with(&params, &consts, "rows", batch.div_ceil(cores))?;
+    let most = batch.div_ceil(cores).min(tune.max_rows());
+    let (text, _) = KERNEL.largest_with(&params, &consts, "rows", most)?;
     let beats = (4 * site.len).div_ceil(BEAT_BYTES);
     let load = Load {
         flight: BEAT_BYTES as f64,

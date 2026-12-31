@@ -301,11 +301,15 @@ fn sim_turbo_c2c() {
             let m = parsed_plain.module(&defs).expect("compile plain B=1");
             assert!(write_axmodel(&m).is_ok());
         }
+        let ppkb = format!("prog_kb={}", crate::mtp::tier_prog_kb(b));
+        let pej = format!("exp_joined={}", crate::mtp::tier_exp_joined(b));
         let defs_c2c = [
             "n_cores=4",
             pb.as_str(),
             plo.as_str(),
             phi.as_str(),
+            ppkb.as_str(),
+            pej.as_str(),
             "rounds=2",
             "rank=0",
             "channels=2",
@@ -699,7 +703,7 @@ fn sim_hyper_step() {
 #[test]
 fn compile_c2c_tiers() {
     let parsed = parse_resident(tessera_ax8860_kernels::DS41_TURBO_C2C).unwrap();
-    for b in [1usize, 2, 4, 8, 16] {
+    for b in [1usize, 2, 4, 6, 8, 16] {
         let (elo, ehi) = crate::turbo_doorbell::tier_exp_slices(b);
         let pkb = crate::mtp::tier_prog_kb(b);
         let ej = crate::mtp::tier_exp_joined(b);

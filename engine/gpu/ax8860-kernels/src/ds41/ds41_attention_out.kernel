@@ -64,14 +64,11 @@ segment {
     c = load cosines on sdma[1]
     s = load sines on sdma[1]
     z = load x[:, first_group * group_inputs..+core_groups * group_inputs] on sdma[0]
-    buffer a_w[own_a] fp8[128, group_inputs]
-    buffer a_s[own_a] u8[group_inputs / 16, 128]
+    let abufs = min(2, own_a)
+    buffer a_w[abufs] fp8[128, group_inputs]
+    buffer a_s[abufs] u8[group_inputs / 16, 128]
     keep buffer b_w[own_b] fp8[128, middles]
     keep buffer b_s[own_b] u8[middles / 16, 128]
-    for p in 0..own_a {
-        a_w[p][:] = load wa[(core * own_a + p) * 128..+128, :] on sdma[p % 2]
-        a_s[p][:] = load sa[core * own_a + p] on sdma[p % 2]
-    }
     for h in 0..core_heads {
         let tail = z[:, h * width + width - rotary..+rotary]
         buffer swapped bf16[batch, 128]
@@ -82,8 +79,11 @@ segment {
     }
     buffer m bf16[batch, own_a * 128]
     for p in 0..own_a {
+        let ap = p % abufs
+        a_w[ap][:] = load wa[(core * own_a + p) * 128..+128, :] on sdma[p % 2]
+        a_s[ap][:] = load sa[core * own_a + p] on sdma[p % 2]
         let local_g = (core * own_a + p) / (rank_of_group / 128) - first_group
-        product_mxfp8_128(m[:, p * 128..+128], z[:, local_g * group_inputs..+group_inputs], a_w[p], a_s[p], batch, group_inputs, p % 4)
+        product_mxfp8_128(m[:, p * 128..+128], z[:, local_g * group_inputs..+group_inputs], a_w[ap], a_s[ap], batch, group_inputs, p % 4)
     }
     for p in 0..min(early, own_b) {
         load_b(p)

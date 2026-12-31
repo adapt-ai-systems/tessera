@@ -8,9 +8,9 @@ param batch = 1 in 1..=1024
 param slices = 32 in 1..=65536
 param hidden = 5120 in 1024..=1048576 step 1024
 param limit = 10.0
-param up_buffers = 4 in 1..=64
+param up_buffers = 2 in 1..=64
 param down_buffers = 2 in 1..=16
-param joined = 10 in [1, 2, 4, 5, 8, 10, 20]
+param joined = 10 in [1, 2, 4, 5, 8, 10, 20, 40]
 param param_buffers = 16 in 1..=1024
 param rounds = 2 in 0..=8
 param rank = 0 in 0..=(1 << rounds) - 1
@@ -22,8 +22,6 @@ assert slices % cores == 0, "each core must have the same number of slices"
 let mine = slices / cores
 let passes = hidden / 1024
 let products = hidden / 128
-let most = 8
-let groups = div_ceil(mine, most)
 let sum_rows = div_ceil(batch, 8) * 8
 let parts = channels << rounds
 assert products % joined == 0, "joined must divide the products"
@@ -60,14 +58,15 @@ segment {
     buffer w[buffers] fp4[256, hidden]
     buffer ws[buffers] u8[2, passes, 32 * 128 * 2]
     let sets = products / joined
-    let dbufs = min(down_buffers, sets)
-    buffer d[dbufs] fp4[joined * 128, most * 128]
-    buffer ds[dbufs] u8[joined, most, 4 * 128 * 2]
-    let ibufs = min(2, groups)
-    buffer inner[ibufs] bf16[batch, most * 128]
-    buffer sums[(groups > 1) * products + (groups == 1)] fp32[sum_rows, 128]
+    let dbufs = min(down_buffers, mine * sets)
+    buffer d[dbufs] fp4[joined * 128, 128]
+    buffer ds[dbufs] u8[joined, 4 * 128 * 2]
+    let ibufs = min(up_buffers, mine)
+    buffer inner[ibufs] bf16[batch, 128]
+    buffer sums[(mine > 1) * products + (mine == 1)] fp32[sum_rows, 128]
     buffer out bf16[batch, hidden]
-    buffer params[param_buffers] u8[512 + most * 4 * 128 * 2]
+    buffer params[param_buffers] u8[512 + 32 * 128 * 2]
+    buffer dparams[param_buffers] u8[512 + 4 * 128 * 2]
     let pbufs = min(4, mine)
     buffer partial[pbufs * 2] fp32[sum_rows, 128]
     buffer gu[pbufs] bf16[batch, 256]
@@ -77,68 +76,63 @@ segment {
     buffer above_b[pbufs] bf16[batch, 128]
     buffer up_b[pbufs] bf16[batch, 128]
     buffer z_b[pbufs] bf16[batch, 128]
-    for g in 0..groups {
-        let here = min(most, mine - g * most)
-        for i in 0..here {
-            let slice = g * most + i
-            let at = slice % buffers
-            let pb = slice % pbufs
-            w[at][:] = load gate_up[core * mine + slice] on sdma[slice % 2]
-            ws[at][:] = load gate_up_scales[core * mine + slice] on sdma[slice % 2]
-            for half in 0..2 {
-                let unit = (2 * slice + half) % 4
-                for pass in 0..passes {
-                    let of = 1024 * pass..+1024
-                    let ps = params[((2 * slice + half) * passes + pass) % param_buffers]
-                    ps[:] = dau.add_zeros(ws[at][half, pass, :])
-                    if passes == 1 {
-                        gu[pb][:, 128 * half..+128] = conv.nvfp4(xs[:, of], w[at][128 * half..+128, of], ps) on conv[unit]
-                    }
-                    if passes > 1 && pass == 0 {
-                        partial[pb * 2 + half][:] = conv.nvfp4.first(xs[:, of], w[at][128 * half..+128, of], ps) on conv[unit]
-                    }
-                    if pass > 0 && pass < passes - 1 {
-                        partial[pb * 2 + half][:] = conv.nvfp4.middle(xs[:, of], w[at][128 * half..+128, of], ps) on conv[unit]
-                    }
-                    if passes > 1 && pass == passes - 1 {
-                        gu[pb][:, 128 * half..+128] = conv.nvfp4.last(xs[:, of], w[at][128 * half..+128, of], ps, partial[pb * 2 + half]) on conv[unit]
-                    }
+    for slice in 0..mine {
+        let at = slice % buffers
+        let in_buf = slice % ibufs
+        let pb = slice % pbufs
+        w[at][:] = load gate_up[core * mine + slice] on sdma[slice % 2]
+        ws[at][:] = load gate_up_scales[core * mine + slice] on sdma[slice % 2]
+        for half in 0..2 {
+            let unit = (2 * slice + half) % 4
+            for pass in 0..passes {
+                let of = 1024 * pass..+1024
+                let ps = params[((2 * slice + half) * passes + pass) % param_buffers]
+                ps[:] = dau.add_zeros(ws[at][half, pass, :])
+                if passes == 1 {
+                    gu[pb][:, 128 * half..+128] = conv.nvfp4(xs[:, of], w[at][128 * half..+128, of], ps) on conv[unit]
+                }
+                if passes > 1 && pass == 0 {
+                    partial[pb * 2 + half][:] = conv.nvfp4.first(xs[:, of], w[at][128 * half..+128, of], ps) on conv[unit]
+                }
+                if pass > 0 && pass < passes - 1 {
+                    partial[pb * 2 + half][:] = conv.nvfp4.middle(xs[:, of], w[at][128 * half..+128, of], ps) on conv[unit]
+                }
+                if passes > 1 && pass == passes - 1 {
+                    gu[pb][:, 128 * half..+128] = conv.nvfp4.last(xs[:, of], w[at][128 * half..+128, of], ps, partial[pb * 2 + half]) on conv[unit]
                 }
             }
-            let unit = slice % 4
-            gs[pb][:] = teng.mul(gu[pb][:, ..128], scales[slice, 0, 0]) on teng[unit]
-            us[pb][:] = teng.mul(gu[pb][:, 128..], scales[slice, 1, 0]) on teng[unit]
-            gate_b[pb][:] = teng.silu_min(table, gs[pb], high) on teng[unit]
-            above_b[pb][:] = teng.max(us[pb], low) on teng[unit]
-            up_b[pb][:] = teng.min(above_b[pb], high) on teng[unit]
-            z_b[pb][:] = teng.mul(gate_b[pb], up_b[pb]) on teng[unit]
-            inner[g % ibufs][:, 128 * i..+128] = teng.mul(z_b[pb], factors[slice, :, ..1]) on teng[unit]
         }
+        let unit = slice % 4
+        gs[pb][:] = teng.mul(gu[pb][:, ..128], scales[slice, 0, 0]) on teng[unit]
+        us[pb][:] = teng.mul(gu[pb][:, 128..], scales[slice, 1, 0]) on teng[unit]
+        gate_b[pb][:] = teng.silu_min(table, gs[pb], high) on teng[unit]
+        above_b[pb][:] = teng.max(us[pb], low) on teng[unit]
+        up_b[pb][:] = teng.min(above_b[pb], high) on teng[unit]
+        z_b[pb][:] = teng.mul(gate_b[pb], up_b[pb]) on teng[unit]
+        inner[in_buf][:] = teng.mul(z_b[pb], factors[slice, :, ..1]) on teng[unit]
         for set in 0..sets {
-            let dat = set % dbufs
-            for i in 0..here {
-                let slice = core * mine + g * most + i
-                d[dat][:, 128 * i..+128] = load down[slice][joined * 128 * set..+joined * 128, :] on sdma[set % 2]
-                ds[dat][:, i, :] = load down_scales[slice][joined * set..+joined, :] on sdma[set % 2]
-            }
+            let step = slice * sets + set
+            let dat = step % dbufs
+            let sd = (step + 1) % 2
+            d[dat][:] = load down[core * mine + slice][joined * 128 * set..+joined * 128, :] on sdma[sd]
+            ds[dat][:] = load down_scales[core * mine + slice][joined * set..+joined, :] on sdma[sd]
             for j in 0..joined {
                 let p = set * joined + j
-                let ps = params[p % param_buffers][..512 + here * 4 * 128 * 2]
-                ps[:] = dau.add_zeros(ds[dat][j, ..here, :])
-                let ws = d[dat][128 * j..+128, ..128 * here]
-                let from = inner[g % ibufs][:, ..128 * here]
-                let unit = p % 4
-                if groups == 1 {
-                    out[:, 128 * p..+128] = conv.nvfp4(from, ws, ps) on conv[unit]
+                let dp = dparams[(slice * products + p) % param_buffers]
+                dp[:] = dau.add_zeros(ds[dat][j, :])
+                let ws_d = d[dat][128 * j..+128, :]
+                let cunit = p % 4
+                if mine == 1 {
+                    out[:, 128 * p..+128] = conv.nvfp4(inner[in_buf], ws_d, dp) on conv[cunit]
                 }
-                if groups > 1 && g == 0 {
-                    sums[p][:] = conv.nvfp4.first(from, ws, ps) on conv[unit]
+                if mine > 1 && slice == 0 {
+                    sums[p][:] = conv.nvfp4.first(inner[in_buf], ws_d, dp) on conv[cunit]
                 }
-                if g > 0 && g < groups - 1 {
-                    sums[p][:] = conv.nvfp4.middle(from, ws, ps) on conv[unit]
+                if slice > 0 && slice < mine - 1 {
+                    sums[p][:] = conv.nvfp4.middle(inner[in_buf], ws_d, dp) on conv[cunit]
                 }
-                if g > 0 && g == groups - 1 {
-                    out[:, 128 * p..+128] = conv.nvfp4.last(from, ws, ps, sums[p]) on conv[unit]
+                if slice > 0 && slice == mine - 1 {
+                    out[:, 128 * p..+128] = conv.nvfp4.last(inner[in_buf], ws_d, dp, sums[p]) on conv[cunit]
                 }
             }
         }

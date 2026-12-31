@@ -11,20 +11,24 @@ pub fn tier_exp_slices(batch: usize) -> (usize, usize) {
         1 => (32, 36),
         2 => (48, 64),
         4 => (64, 116),
-        8 => (128, 256),
-        16 => (192, 384),
+        8 => (128, 192),
+        16 => (128, 288),
         _ => (64, 128),
     }
 }
 
 /// Returns OCM program budget in KiB for a batch tier.
 pub(crate) fn tier_prog_kb(batch: usize) -> usize {
-    if batch >= 16 { 1792 } else { 1920 }
+    match batch {
+        16 => 2624,
+        8 => 2304,
+        _ => 1920,
+    }
 }
 
 /// Returns `exp_joined` parameter for `split_experts_nvfp4`.
 pub(crate) fn tier_exp_joined(_batch: usize) -> usize {
-    10
+    40
 }
 
 #[cfg(feature = "ax8860")]

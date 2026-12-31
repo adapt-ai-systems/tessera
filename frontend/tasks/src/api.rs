@@ -856,6 +856,8 @@ pub trait Recall: Send + Sync {
 pub struct Model {
     pub steering: tessera_engine::SteeringPlan,
     pub info: Info,
+    /// Extra model ids accepted on LLM routes.
+    pub aliases: Vec<String>,
     /// Unix timestamp in seconds when the model loaded.
     pub created: u64,
     pub tokens: Arc<dyn Tokens>,
@@ -900,6 +902,7 @@ impl Model {
             .map_or(0, |d| d.as_secs());
         Self {
             info,
+            aliases: Vec::new(),
             created,
             tokens,
             chat: None,
@@ -966,7 +969,9 @@ impl Model {
 
     /// Whether `id` names this model or its LLM companion.
     pub fn accepts_llm(&self, id: &str) -> bool {
-        id == self.info.name || self.llm_companion().as_deref() == Some(id)
+        id == self.info.name
+            || self.aliases.iter().any(|a| a == id)
+            || self.llm_companion().as_deref() == Some(id)
     }
 
     /// Whether `id` names this model or its STT companion.

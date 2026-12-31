@@ -607,3 +607,53 @@ pub(crate) fn pcg64_odd_mult(seed: u64, count: usize, vocab_size: i64) -> Vec<i6
     }
     out
 }
+
+/// Accumulates BF16 rows into FP32 buffers in parallel.
+#[cfg(feature = "ax8860")]
+pub(crate) fn accum_bf16_par(
+    pool: &tessera_ax8860::qwen4::pool::ThreadPool,
+    src: &[u16],
+    dst: &mut [Vec<f32>],
+    n: usize,
+    dim: usize,
+) {
+    use tessera_ax8860::qwen4::math::axpy_bf16;
+    if n <= 1 {
+        axpy_bf16(&mut dst[0], &src[..dim], 1.0);
+        return;
+    }
+    let sp = src.as_ptr() as usize;
+    let dp = dst.as_mut_ptr() as usize;
+    pool.parallel_n(n.min(12), |tid, nt| {
+        for b in (tid..n).step_by(nt) {
+            let s = unsafe { std::slice::from_raw_parts((sp as *const u16).add(b * dim), dim) };
+            let d = unsafe { &mut *(dp as *mut Vec<f32>).add(b) };
+            axpy_bf16(d, s, 1.0);
+        }
+    });
+}
+
+/// Converts FP32 rows back to BF16 in parallel.
+#[cfg(feature = "ax8860")]
+pub(crate) fn store_bf16_par(
+    pool: &tessera_ax8860::qwen4::pool::ThreadPool,
+    src: &[Vec<f32>],
+    dst: &mut [u16],
+    n: usize,
+    dim: usize,
+) {
+    use tessera_ax8860::qwen4::math::f32_to_bf16_slice;
+    if n <= 1 {
+        f32_to_bf16_slice(&src[0], &mut dst[..dim]);
+        return;
+    }
+    let sp = src.as_ptr() as usize;
+    let dp = dst.as_mut_ptr() as usize;
+    pool.parallel_n(n.min(12), |tid, nt| {
+        for b in (tid..n).step_by(nt) {
+            let s = unsafe { &*(sp as *const Vec<f32>).add(b) };
+            let d = unsafe { std::slice::from_raw_parts_mut((dp as *mut u16).add(b * dim), dim) };
+            f32_to_bf16_slice(s, d);
+        }
+    });
+}

@@ -207,6 +207,7 @@ fn open_companions(load: &Load, settings: &Settings) -> Result<(), String> {
     *load.beside.lock().expect("the beside lock") = Beside {
         asr: Some(opened.asr),
         speech,
+        ..Beside::default()
     };
     Ok(())
 }

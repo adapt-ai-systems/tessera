@@ -237,6 +237,7 @@ pub struct Load<'a> {
 pub struct Beside {
     pub asr: Option<Arc<dyn StreamAsr>>,
     pub speech: Option<Arc<dyn Speech>>,
+    pub aliases: Vec<String>,
 }
 
 /// Runs `f` inside one progress step and finishes on `Ok`.
@@ -345,6 +346,7 @@ impl<'a> Load<'a> {
     pub fn fill(&self, tokens: Arc<dyn Tokens>, with: impl FnOnce(&mut Model)) {
         let beside = std::mem::take(&mut *self.beside.lock().expect("the beside lock"));
         let mut model = Model {
+            aliases: beside.aliases,
             default_effort: self.options.default_effort.clone(),
             default_thinking_budget: self.options.default_thinking_budget,
             steering: self.options.steering.get().cloned().unwrap_or_default(),

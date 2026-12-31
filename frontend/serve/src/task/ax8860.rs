@@ -34,6 +34,23 @@ fn fallback_chat_cfg(
     })
 }
 
+/// Builds basename and quant-stripped aliases for `model_dir`.
+fn model_aliases(model_dir: &std::path::Path) -> Vec<String> {
+    let Some(base) = model_dir.file_name().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let mut out = vec![base.to_string()];
+    for sfx in ["-NVFP4", "-FP8", "-BF16", "-AWQ", "-GPTQ"] {
+        if let Some(stem) = base.strip_suffix(sfx)
+            && !stem.is_empty()
+            && !out.iter().any(|s| s == stem)
+        {
+            out.push(stem.to_string());
+        }
+    }
+    out
+}
+
 /// Loads DeepSeek-V4.1-Flash on 4-chip AX8860P and serves requests.
 pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
@@ -91,9 +108,15 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         .mark_data(meta.config.as_deref())
         .map_err(|e| e.to_string())?;
     let waker = Waker::Seat(seat.asker());
+    load.beside
+        .lock()
+        .expect("the beside lock")
+        .aliases
+        .extend(model_aliases(&o.model));
     let mut jobs = seated(load, generate, false, waker, None, recall);
     let mut parked = AxParked::default();
     loop {
+        let idle = engine.idle_handle();
         let mut batch = AxBatch::resumed(&mut engine, Box::new(Fair), parked);
         if let Some(rows) = o.max_batch_rows {
             batch.budget(rows);
@@ -103,6 +126,9 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
                 Turn::Step { admit } => batch.admitting(admit),
                 Turn::Leave => break batch.park().map_err(|e| e.to_string())?,
                 Turn::Load => continue,
+            }
+            if !batch.busy() {
+                idle.park().map_err(|e| e.to_string())?;
             }
             let ready = jobs.ready(batch.busy());
             super::priority::drain_jobs(&mut batch, ready, load.priority.as_ref());

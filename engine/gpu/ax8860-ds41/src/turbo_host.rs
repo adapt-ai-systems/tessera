@@ -12,9 +12,9 @@ use super::mtp::{
 };
 use super::ops::{NgramHasher, build_token_map};
 use super::turbo_proto::{
-    COMM_C2C, CpuLayer, MSG_C2C_HELLO, MSG_ERROR, MSG_MTP_VERIFY_REQ, MSG_READY, MSG_SHUTDOWN,
-    MSG_STEP_BATCH_RESP, MSG_WEIGHTS_DONE, OP_ALLREDUCE_BF16, OP_BARRIER, PhyLayer, PhyManifest,
-    PhyProj, Reader, SlotStepReq, TurboConfigMsg, decode_c2c_hello, decode_error,
+    COMM_C2C, CpuLayer, MSG_C2C_HELLO, MSG_ERROR, MSG_MTP_VERIFY_REQ, MSG_PARK_RESIDENT, MSG_READY,
+    MSG_SHUTDOWN, MSG_STEP_BATCH_RESP, MSG_WEIGHTS_DONE, OP_ALLREDUCE_BF16, OP_BARRIER, PhyLayer,
+    PhyManifest, PhyProj, Reader, SlotStepReq, TurboConfigMsg, decode_c2c_hello, decode_error,
     decode_step_resp_log, encode_c2c_table, encode_config, encode_cpu_final, encode_cpu_layer,
     encode_manifest, encode_mtp_commit, encode_mtp_cpu_layer, encode_mtp_cpu_meta,
     encode_mtp_draft_req, encode_mtp_manifest, encode_mtp_markov_req, encode_reset_slot,
@@ -22,12 +22,14 @@ use super::turbo_proto::{
 };
 use super::weights::Ds41Config;
 use crate::axcl_rt::{AxclDevBuf, AxclDeviceCtx, AxclRuntime};
-use crate::nvfp4_st::StDir;
+pub(crate) use crate::nvfp4_st::{SlabPacker, StDir, rel_mxfp8, rel_proj};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
-use tessera_ax8860::qwen4::gguf::f32_to_bf16;
+use std::time::{Duration, Instant};
+
+/// Refresh resident NPU tasks before the kernel watchdog (~60s).
+const RESIDENT_REFRESH: Duration = Duration::from_secs(20);
 
 /// Configuration for the 4-chip MaixBlade host HDMA + on-chip worker cluster.
 pub struct TurboHostCfg {
@@ -50,136 +52,6 @@ pub struct TurboHostCfg {
     pub cache_dir: String,
 }
 
-/// Packs one layer into a contiguous staging slab.
-type ProjOffs = (usize, usize, usize);
-
-pub(crate) struct SlabPacker {
-    buf: Vec<u8>,
-}
-
-impl SlabPacker {
-    pub(crate) fn new(cap: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(cap),
-        }
-    }
-
-    fn alloc(&mut self, len: usize) -> usize {
-        let off = self.buf.len().next_multiple_of(64);
-        self.buf.resize(off + len, 0);
-        off
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn add_proj_gs(
-        &mut self,
-        st: &StDir,
-        stem: &str,
-        r0: usize,
-        r1: usize,
-        c0: usize,
-        c1: usize,
-        pad_rows: usize,
-        pad_k: usize,
-    ) -> Result<(ProjOffs, f32), String> {
-        let w_bytes = pad_rows * (pad_k / 2);
-        let s_bytes = pad_rows * (pad_k.next_multiple_of(512) / 16);
-        let f_bytes = pad_rows * 2;
-        let w_off = self.alloc(w_bytes);
-        let s_off = self.alloc(s_bytes);
-        let f_off = self.alloc(f_bytes);
-        let mut w_tmp = vec![0u8; w_bytes];
-        let mut s_tmp = vec![0u8; s_bytes];
-        let gs = st.load_nvfp4(
-            stem, r0, r1, c0, c1, pad_rows, pad_k, &mut w_tmp, &mut s_tmp,
-        )?;
-        self.buf[w_off..w_off + w_bytes].copy_from_slice(&w_tmp);
-        self.buf[s_off..s_off + s_bytes].copy_from_slice(&s_tmp);
-        let fb = f32_to_bf16(gs).to_le_bytes();
-        for r in 0..pad_rows {
-            self.buf[f_off + 2 * r] = fb[0];
-            self.buf[f_off + 2 * r + 1] = fb[1];
-        }
-        Ok(((w_off, s_off, f_off), gs))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn add_mxfp8(
-        &mut self,
-        st: &StDir,
-        stem: &str,
-        r0: usize,
-        r1: usize,
-        c0: usize,
-        c1: usize,
-        pad_rows: usize,
-        pad_k: usize,
-    ) -> Result<(usize, usize), String> {
-        let w_bytes = pad_rows * pad_k;
-        let s_bytes = pad_rows * (pad_k / 16);
-        let w_off = self.alloc(w_bytes);
-        let s_off = self.alloc(s_bytes);
-        let mut w_tmp = vec![0u8; w_bytes];
-        let mut s_tmp = vec![0u8; s_bytes];
-        st.load_mxfp8(
-            stem, r0, r1, c0, c1, pad_rows, pad_k, &mut w_tmp, &mut s_tmp,
-        )?;
-        self.buf[w_off..w_off + w_bytes].copy_from_slice(&w_tmp);
-        self.buf[s_off..s_off + s_bytes].copy_from_slice(&s_tmp);
-        Ok((w_off, s_off))
-    }
-
-    pub(crate) fn add_hc_bf16(&mut self, st: &StDir, key: &str) -> Result<(usize, usize), String> {
-        let mat = st.read_f32(key, 0, 0)?;
-        let w_off = self.alloc(mat.len() * 2);
-        for (i, &v) in mat.iter().enumerate() {
-            let b = f32_to_bf16(v).to_le_bytes();
-            self.buf[w_off + 2 * i] = b[0];
-            self.buf[w_off + 2 * i + 1] = b[1];
-        }
-        Ok((w_off, 0))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn add_proj(
-        &mut self,
-        st: &StDir,
-        stem: &str,
-        r0: usize,
-        r1: usize,
-        c0: usize,
-        c1: usize,
-        pad_rows: usize,
-        pad_k: usize,
-    ) -> Result<(usize, usize, usize), String> {
-        Ok(self
-            .add_proj_gs(st, stem, r0, r1, c0, c1, pad_rows, pad_k)?
-            .0)
-    }
-
-    pub(crate) fn upload(self, ctx: &AxclDeviceCtx) -> Result<AxclDevBuf, String> {
-        let dev = ctx.alloc_with_pa(self.buf.len(), false)?;
-        ctx.h2d(&dev, &self.buf)?;
-        Ok(dev)
-    }
-}
-
-pub(crate) fn rel_proj(base: u64, offs: (usize, usize, usize)) -> PhyProj {
-    PhyProj {
-        w: base + offs.0 as u64,
-        s: base + offs.1 as u64,
-        f: base + offs.2 as u64,
-    }
-}
-
-pub(crate) fn rel_mxfp8(base: u64, offs: (usize, usize)) -> PhyProj {
-    PhyProj {
-        w: base + offs.0 as u64,
-        s: base + offs.1 as u64,
-        f: 0,
-    }
-}
-
 struct RankHandle {
     slabs: Vec<AxclDevBuf>,
     pid: u32,
@@ -196,6 +68,7 @@ pub struct Ds41TurboCluster {
     hashers: Vec<Option<NgramHasher>>,
     dspark_heads: Option<DsparkHeads>,
     mtp_steps: usize,
+    resident_since: Option<Instant>,
     ranks: Vec<RankHandle>,
     _rt: Arc<AxclRuntime>,
 }
@@ -358,7 +231,7 @@ impl Ds41TurboCluster {
 
         let load_s = t0.elapsed().as_secs_f64();
         eprintln!("ax8860_ds41_turbo_host: 4-chip HDMA + worker boot ready in {load_s:.2}s");
-        Ok(Self {
+        let mut cluster = Self {
             _rt: rt,
             st,
             cfg,
@@ -368,8 +241,25 @@ impl Ds41TurboCluster {
             hashers,
             dspark_heads,
             mtp_steps,
+            resident_since: Some(Instant::now()),
             ranks,
-        })
+        };
+        cluster.park_resident()?;
+        Ok(cluster)
+    }
+
+    /// Parks active resident NPU tasks across all four chips.
+    pub fn park_resident(&mut self) -> Result<(), String> {
+        if self.resident_since.is_none() {
+            return Ok(());
+        }
+        for rh in &self.ranks {
+            rh.ctx.make_current()?;
+            rh.ctx.worker_send_framed(rh.pid, &[MSG_PARK_RESIDENT])?;
+        }
+        self.pump_until_ready()?;
+        self.resident_since = None;
+        Ok(())
     }
 
     /// Resets KV cache and Engram state for one slot.
@@ -403,6 +293,12 @@ impl Ds41TurboCluster {
         entries: &[(usize, u32, usize)],
         is_mtp_verify: bool,
     ) -> Result<Vec<u32>, String> {
+        if self
+            .resident_since
+            .is_some_and(|t| t.elapsed() >= RESIDENT_REFRESH)
+        {
+            self.park_resident()?;
+        }
         let n = entries.len();
         if n == 0 || (!is_mtp_verify && n > self.max_batch) {
             return Err(format!(
@@ -458,7 +354,9 @@ impl Ds41TurboCluster {
             rh.ctx.make_current()?;
             rh.ctx.worker_send_framed(rh.pid, &req_bytes)?;
         }
-        self.pump_until_picks(n, entries[0].2, t_step, t_ipc, eng_ms)
+        let picks = self.pump_until_picks(n, entries[0].2, t_step, t_ipc, eng_ms)?;
+        self.resident_since.get_or_insert_with(Instant::now);
+        Ok(picks)
     }
 
     fn pump_until_ready(&self) -> Result<(), String> {
@@ -530,9 +428,9 @@ impl Ds41TurboCluster {
                             for line in log.lines() {
                                 eprintln!("{line}");
                             }
-                            if pos0 == 20 {
+                            if pos0 == 20 || pos0 == 80 {
                                 eprintln!(
-                                    "[host-prof pos=20 n={n}] host_total={:.2}ms (engram={eng_ms:.2}ms ipc+worker={:.2}ms)",
+                                    "[host-prof pos={pos0} n={n}] host_total={:.2}ms (engram={eng_ms:.2}ms ipc+worker={:.2}ms)",
                                     t_step.elapsed().as_secs_f64() * 1e3,
                                     t_ipc.elapsed().as_secs_f64() * 1e3,
                                 );
@@ -559,6 +457,12 @@ impl Ds41TurboCluster {
         seed_tok: u32,
         pos: usize,
     ) -> Result<(Vec<u32>, usize, u32), String> {
+        if self
+            .resident_since
+            .is_some_and(|t| t.elapsed() >= RESIDENT_REFRESH)
+        {
+            self.park_resident()?;
+        }
         let dim = self.cfg.dim;
         let k_blk = self.mtp_steps.clamp(1, self.cfg.dspark_block_size);
         let mrank = self.cfg.dspark_markov_rank;

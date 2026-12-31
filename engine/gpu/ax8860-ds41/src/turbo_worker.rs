@@ -18,18 +18,18 @@ use super::mtp::{build_split_expert_plan, tp4_expert_slice_range};
 #[cfg(feature = "ax8860")]
 use super::mtp_worker::{MTP_B_EXEC, MtpWorkerState};
 #[cfg(feature = "ax8860")]
-use super::ops::{DS41_1214_GUARD, RopeTable};
+use super::ops::{DS41_1214_GUARD, RopeTable, accum_bf16_par, store_bf16_par};
 #[cfg(feature = "ax8860")]
 use super::turbo_doorbell::TurboDoorbell;
 #[cfg(feature = "ax8860")]
 use super::turbo_host::batch_tier;
 #[cfg(feature = "ax8860")]
 use super::turbo_proto::{
-    CpuLayer, MSG_MTP_COMMIT, MSG_MTP_DRAFT_REQ, MSG_MTP_MARKOV_REQ, MSG_MTP_VERIFY_REQ, MSG_READY,
-    MSG_RESET_SLOT, MSG_SHUTDOWN, MSG_STEP_BATCH_REQ, PhyManifest, Reader, SlotStepReq, StepProf,
-    append_log_file, decode_mtp_commit, decode_mtp_draft_req, decode_mtp_markov_req,
-    decode_step_req, encode_error, encode_step_resp_log, fmt_vec_bf16, fmt_vec_f32,
-    host_all_reduce_bf16, recv_worker_init, update_top5_bf16,
+    CpuLayer, MSG_MTP_COMMIT, MSG_MTP_DRAFT_REQ, MSG_MTP_MARKOV_REQ, MSG_MTP_VERIFY_REQ,
+    MSG_PARK_RESIDENT, MSG_READY, MSG_RESET_SLOT, MSG_SHUTDOWN, MSG_STEP_BATCH_REQ, PhyManifest,
+    Reader, SlotStepReq, StepProf, append_log_file, decode_mtp_commit, decode_mtp_draft_req,
+    decode_mtp_markov_req, decode_step_req, encode_error, encode_step_resp_log, fmt_vec_bf16,
+    fmt_vec_f32, host_all_reduce_bf16, recv_worker_init, update_top5_bf16,
 };
 #[cfg(feature = "ax8860")]
 use super::weights::{Ds41Config, KvCaches, quant_win_kv};
@@ -48,7 +48,7 @@ use tessera_ax8860::qwen4::doorbell::CmmBuf;
 #[cfg(feature = "ax8860")]
 use tessera_ax8860::qwen4::doorbell::Context;
 #[cfg(feature = "ax8860")]
-use tessera_ax8860::qwen4::math::{argmax_bf16, axpy_bf16, bf16_to_f32_slice, f32_to_bf16_slice};
+use tessera_ax8860::qwen4::math::{argmax_bf16, bf16_to_f32_slice};
 #[cfg(feature = "ax8860")]
 use tessera_ax8860::qwen4::pool::ThreadPool;
 
@@ -324,7 +324,7 @@ impl TurboState {
         let mut prof = StepProf::default();
         let mut log = String::new();
         let dbg = self.debug_layer0 && self.rank == 0;
-        let do_prof = (self.profile || reqs[0].pos == 20) && self.rank == 0;
+        let do_prof = (self.profile || reqs[0].pos == 20 || reqs[0].pos == 80) && self.rank == 0;
 
         // Upload initial embeddings, zero scratch, fill RoPE tables.
         {
@@ -681,17 +681,13 @@ impl TurboState {
                     )?;
                     self.b.out_hid.inval_fast(b_exec * dim * 2)?;
                     let out = self.b.out_hid.as_u16_mut(b_exec * dim);
-                    for b in 0..n {
-                        axpy_bf16(&mut routed_f[b], &out[b * dim..(b + 1) * dim], 1.0);
-                    }
+                    accum_bf16_par(&self.pool, out, &mut routed_f, n, dim);
                 }
                 let out = self.b.out_hid.as_u16_mut(b_exec * dim);
                 if b_exec > n {
                     out[n * dim..].fill(0);
                 }
-                for b in 0..n {
-                    f32_to_bf16_slice(&routed_f[b], &mut out[b * dim..(b + 1) * dim]);
-                }
+                store_bf16_par(&self.pool, &routed_f, out, n, dim);
                 prof.moe_npu += t_moe.elapsed().as_secs_f64() * 1e3;
                 if self.db.is_c2c {
                     self.b.out_hid.flush_fast(b_exec * dim * 2)?;
@@ -984,6 +980,10 @@ fn run_worker_inner(
                         mtp.reset_slot(sid)?;
                     }
                 }
+            }
+            MSG_PARK_RESIDENT => {
+                state.db.stop_clean()?;
+                ch.send_framed(&[MSG_READY])?;
             }
             MSG_SHUTDOWN => {
                 let _ = state.db.stop_clean();

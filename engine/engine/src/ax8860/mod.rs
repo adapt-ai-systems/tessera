@@ -58,6 +58,21 @@ pub fn close_gpu(settings: &Settings) -> Result<(), String> {
     tessera_run::close_gpu(settings)
 }
 
+/// Idle parking handle for an active AX8860P cluster.
+#[derive(Clone)]
+pub struct AxIdle(ClusterSlot);
+
+impl AxIdle {
+    /// Parks resident NPU tasks when no requests are active.
+    pub fn park(&self) -> Result<(), Error> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cluster) = guard.as_mut() {
+            cluster.park_resident().map_err(ax_err)?;
+        }
+        Ok(())
+    }
+}
+
 /// Configuration for opening an AX8860P serving engine.
 #[derive(Clone, Debug)]
 pub struct AxConfig {
@@ -188,6 +203,11 @@ impl AxEngine {
             mtp,
             spec_buf,
         })
+    }
+
+    /// Idle parking handle for stopping resident tasks between requests.
+    pub fn idle_handle(&self) -> AxIdle {
+        AxIdle(Arc::clone(&self.cluster))
     }
 
     /// Human-readable cluster summary.
@@ -528,7 +548,9 @@ impl Host for AxEngine {
     }
 
     fn chunk_at(&self, asked: Option<usize>, _decoding: usize) -> usize {
-        asked.unwrap_or(64).max(1)
+        asked
+            .unwrap_or_else(|| self.max_batch.saturating_mul(128))
+            .max(1)
     }
     fn prefill_rows(&self, _decoding: usize) -> Option<usize> {
         None

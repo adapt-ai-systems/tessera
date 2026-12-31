@@ -53,7 +53,7 @@ mod tree;
 mod tree_test;
 
 #[cfg(feature = "ax8860")]
-pub use ax8860::{AxBatch, AxConfig, AxEngine, AxParked, resolve_ax_worker};
+pub use ax8860::{AxBatch, AxConfig, AxEngine, AxIdle, AxParked, resolve_ax_worker};
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };

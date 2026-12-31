@@ -491,6 +491,139 @@ impl StDir {
     }
 }
 
+/// Packs layer projections into one contiguous host staging slab.
+type ProjOffs = (usize, usize, usize);
+
+pub(crate) struct SlabPacker {
+    buf: Vec<u8>,
+}
+
+impl SlabPacker {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    fn alloc(&mut self, len: usize) -> usize {
+        let off = self.buf.len().next_multiple_of(64);
+        self.buf.resize(off + len, 0);
+        off
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_proj_gs(
+        &mut self,
+        st: &StDir,
+        stem: &str,
+        r0: usize,
+        r1: usize,
+        c0: usize,
+        c1: usize,
+        pad_rows: usize,
+        pad_k: usize,
+    ) -> Result<(ProjOffs, f32), String> {
+        let w_bytes = pad_rows * (pad_k / 2);
+        let s_bytes = pad_rows * (pad_k.next_multiple_of(512) / 16);
+        let f_bytes = pad_rows * 2;
+        let w_off = self.alloc(w_bytes);
+        let s_off = self.alloc(s_bytes);
+        let f_off = self.alloc(f_bytes);
+        let mut w_tmp = vec![0u8; w_bytes];
+        let mut s_tmp = vec![0u8; s_bytes];
+        let gs = st.load_nvfp4(
+            stem, r0, r1, c0, c1, pad_rows, pad_k, &mut w_tmp, &mut s_tmp,
+        )?;
+        self.buf[w_off..w_off + w_bytes].copy_from_slice(&w_tmp);
+        self.buf[s_off..s_off + s_bytes].copy_from_slice(&s_tmp);
+        let fb = f32_to_bf16(gs).to_le_bytes();
+        for r in 0..pad_rows {
+            self.buf[f_off + 2 * r] = fb[0];
+            self.buf[f_off + 2 * r + 1] = fb[1];
+        }
+        Ok(((w_off, s_off, f_off), gs))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_mxfp8(
+        &mut self,
+        st: &StDir,
+        stem: &str,
+        r0: usize,
+        r1: usize,
+        c0: usize,
+        c1: usize,
+        pad_rows: usize,
+        pad_k: usize,
+    ) -> Result<(usize, usize), String> {
+        let w_bytes = pad_rows * pad_k;
+        let s_bytes = pad_rows * (pad_k / 16);
+        let w_off = self.alloc(w_bytes);
+        let s_off = self.alloc(s_bytes);
+        let mut w_tmp = vec![0u8; w_bytes];
+        let mut s_tmp = vec![0u8; s_bytes];
+        st.load_mxfp8(
+            stem, r0, r1, c0, c1, pad_rows, pad_k, &mut w_tmp, &mut s_tmp,
+        )?;
+        self.buf[w_off..w_off + w_bytes].copy_from_slice(&w_tmp);
+        self.buf[s_off..s_off + s_bytes].copy_from_slice(&s_tmp);
+        Ok((w_off, s_off))
+    }
+
+    pub(crate) fn add_hc_bf16(&mut self, st: &StDir, key: &str) -> Result<(usize, usize), String> {
+        let mat = st.read_f32(key, 0, 0)?;
+        let w_off = self.alloc(mat.len() * 2);
+        for (i, &v) in mat.iter().enumerate() {
+            let b = f32_to_bf16(v).to_le_bytes();
+            self.buf[w_off + 2 * i] = b[0];
+            self.buf[w_off + 2 * i + 1] = b[1];
+        }
+        Ok((w_off, 0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_proj(
+        &mut self,
+        st: &StDir,
+        stem: &str,
+        r0: usize,
+        r1: usize,
+        c0: usize,
+        c1: usize,
+        pad_rows: usize,
+        pad_k: usize,
+    ) -> Result<(usize, usize, usize), String> {
+        Ok(self
+            .add_proj_gs(st, stem, r0, r1, c0, c1, pad_rows, pad_k)?
+            .0)
+    }
+
+    pub(crate) fn upload(
+        self,
+        ctx: &crate::axcl_rt::AxclDeviceCtx,
+    ) -> Result<crate::axcl_rt::AxclDevBuf, String> {
+        let dev = ctx.alloc_with_pa(self.buf.len(), false)?;
+        ctx.h2d(&dev, &self.buf)?;
+        Ok(dev)
+    }
+}
+
+pub(crate) fn rel_proj(base: u64, offs: (usize, usize, usize)) -> super::turbo_proto::PhyProj {
+    super::turbo_proto::PhyProj {
+        w: base + offs.0 as u64,
+        s: base + offs.1 as u64,
+        f: base + offs.2 as u64,
+    }
+}
+
+pub(crate) fn rel_mxfp8(base: u64, offs: (usize, usize)) -> super::turbo_proto::PhyProj {
+    super::turbo_proto::PhyProj {
+        w: base + offs.0 as u64,
+        s: base + offs.1 as u64,
+        f: 0,
+    }
+}
+
 fn find_scale(st: &StDir, stem: &str) -> Option<String> {
     const SUFFIXES: &[&str] = &[".scale", ".weight_scale", ".weight_scale_inv"];
     for sfx in SUFFIXES {

@@ -23,6 +23,7 @@ pub(crate) const MSG_MTP_DRAFT_REQ: u8 = 0x13;
 pub(crate) const MSG_MTP_MARKOV_REQ: u8 = 0x14;
 pub(crate) const MSG_MTP_VERIFY_REQ: u8 = 0x15;
 pub(crate) const MSG_MTP_COMMIT: u8 = 0x16;
+pub(crate) const MSG_PARK_RESIDENT: u8 = 0x17;
 pub(crate) const MSG_ERROR: u8 = 0x1e;
 pub(crate) const MSG_SHUTDOWN: u8 = 0x1f;
 pub(crate) const OP_ALLREDUCE_BF16: u8 = 0x20;

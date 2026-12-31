@@ -781,6 +781,12 @@ pub(crate) fn open_towers(
 /// Loads the generator, fills the slot, then steps jobs.
 pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
+    #[cfg(feature = "ax8860")]
+    if settings.gpu() == Some(tessera_engine::Backend::Ax8860)
+        && (load.given("--ax8860-arch").is_some() || tessera_engine::ax8860::can_serve(&o.model))
+    {
+        return super::ax8860::open(load, settings);
+    }
     let bounded = super::bounded::config(o)?;
     let recall = crate::recall::open(load, &settings)?;
     let guided = load.on("--guided");

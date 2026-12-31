@@ -11,9 +11,10 @@ default = []
 cuda = ["tessera-run/cuda", "tessera-device-grid/cuda"]
 rocm = ["tessera-run/rocm", "tessera-device-grid/rocm"]
 intel = ["tessera-run/intel", "tessera-device-grid/intel"]
-ax8860 = ["tessera-run/ax8860", "tessera-device-grid/ax8860"]
+ax8860 = ["dep:tessera-ax8860-rt", "tessera-run/ax8860", "tessera-device-grid/ax8860"]
 
 [dependencies]
+tessera-ax8860-rt = { workspace = true, optional = true }
 tessera-run-device = { workspace = true }
 tessera-codec = { workspace = true }
 tessera-codec-ds41 = { workspace = true }

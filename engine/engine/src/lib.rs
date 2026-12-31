@@ -25,6 +25,8 @@ use tessera_lower::{Cache, Device};
 use tessera_run::{Run, lowered_unified_floor, open};
 use tessera_run_device as _;
 
+#[cfg(feature = "ax8860")]
+pub mod ax8860;
 mod bounded;
 mod kv_pool;
 mod owned;

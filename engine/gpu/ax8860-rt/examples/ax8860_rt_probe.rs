@@ -1,6 +1,7 @@
 //! Prints detected AX8860P / AXCL runtime and C2C topology capabilities.
 
 use std::path::Path;
+use tessera_ax8860_rt::arch::{AxArch, AxModelSpec};
 use tessera_ax8860_rt::axcl::{
     AxclDevBuf, AxclHostRuntime, AxclWorker, MEMCPY_D2H, MEMCPY_H2D, MSG_ERROR, MSG_READY,
     ax8860_present, axcl_present, decode_error, encode_error,
@@ -99,5 +100,7 @@ fn main() {
         std::any::type_name::<StepResult>(),
         std::any::type_name::<LocalWorker<fn(&Driver, u32, usize) -> Result<StepResult, String>>>(),
         std::any::type_name::<dyn AxCluster>(),
+        std::any::type_name::<AxArch>(),
+        std::any::type_name::<AxModelSpec>(),
     ];
 }

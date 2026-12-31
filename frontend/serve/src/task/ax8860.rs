@@ -75,15 +75,24 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         )?;
     }
     let max_batch = o.slots.clamp(1, 16);
+    let (mtp, mtp_steps) = match load.given("--mtp") {
+        Some("auto") => (true, 2),
+        Some(v) => {
+            let k = v.parse::<usize>().unwrap_or(0);
+            (k > 0, k.clamp(1, 5))
+        }
+        None => (false, 2),
+    };
+    let worker_env = tessera_frontend_settings::ax8860_worker();
     let ax_cfg = AxConfig {
         model_dir: o.model.clone(),
-        worker_bin: resolve_ax_worker(load.given("--ax8860-worker")),
+        worker_bin: resolve_ax_worker(worker_env.as_deref()),
         max_batch,
         max_seq: o.max_model_len.max(64),
         max_layers: o.config.layer_limit(),
-        c2c_channels: load.count("--ax8860-c2c-channels", 2).clamp(1, 2) as u8,
-        mtp: load.on("--ax8860-mtp"),
-        mtp_steps: load.count("--ax8860-mtp-steps", 3).clamp(1, 5),
+        c2c_channels: tessera_frontend_settings::ax8860_c2c_channels(),
+        mtp,
+        mtp_steps,
         profile: settings.profile.is_some(),
     };
     let seat = load.seat();

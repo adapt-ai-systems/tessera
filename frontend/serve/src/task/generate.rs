@@ -49,10 +49,6 @@ super::serve_entry!("generate" {
         Flag::text("--recall-embed", "<dir>"),
         crate::recall::TOP_K,
         crate::recall::MAX_CHARS,
-        Flag::text("--ax8860-worker", "<path>"),
-        Flag::count("--ax8860-c2c-channels", "<1|2>"),
-        Flag::switch("--ax8860-mtp"),
-        Flag::count("--ax8860-mtp-steps", "<1..5>"),
     ],
     open,
 });

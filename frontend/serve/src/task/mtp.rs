@@ -764,6 +764,10 @@ fn mtp_depth(load: &Load) -> usize {
 }
 
 pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
+    #[cfg(feature = "ax8860")]
+    if settings.gpu() == Some(tessera_engine::Backend::Ax8860) {
+        return super::ax8860::open(load, settings);
+    }
     let (o, depth) = (load.options, mtp_depth(load));
     if let Some(b) = built_in(o)? {
         if mtp_auto(load) && !b.auto_ok {

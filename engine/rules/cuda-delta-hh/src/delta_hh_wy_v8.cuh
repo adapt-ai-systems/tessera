@@ -85,6 +85,299 @@ TESSERA_FN u32 hh_make_k_step(u32 tid, u32 hh) {
     return (u0_tk << 24u) | (u0_m << 16u) | (st_tk << 8u) | st_m;
 }
 
+struct HhFusedIo {
+    u32 io, hh;
+    bool bf_q, bf_k, bf_v, bf_d, bf_b, k_u4, q_u4, scale_bad;
+};
+
+TESSERA_FN HhFusedIo hh_parse_fused_io(
+    const float* q, const float* k, u32 store, float scale) {
+    u32 io = (store >> 1u) & 63u, hh = store >> 8u;
+    bool bf_q = (io & 1u) != 0u, bf_k = (io & 2u) != 0u;
+    return {
+        io, hh, bf_q, bf_k, (io & 4u) != 0u, (io & 8u) != 0u, (io & 16u) != 0u,
+        bf_k && ((reinterpret_cast<u64>(k) & 15ull) == 0ull),
+        bf_q && ((reinterpret_cast<u64>(q) & 15ull) == 0ull),
+        !(fabsf(scale) <= 64.0f),
+    };
+}
+
+TESSERA_FN u32 hh_kv_head(u32 heads, u32 kv_heads, u32 head) {
+    u32 gqa_grp, kh, tmp;
+    hh_divmod_small(heads, kv_heads, gqa_grp, tmp);
+    hh_divmod_small(head, gqa_grp, kh, tmp);
+    return kh;
+}
+
+template <u32 VTILE, u32 NT>
+TESSERA_FN void hh_init_s_reg(
+    float s_reg[NT][4], const float* state, const SlimChunkDesc64& first,
+    u32 pair, u32 width, u32 v_col, u32 s_warp, u32 g, u32 t) {
+    hh_zero_s<NT>(s_reg);
+    if (first.dup_r == 0xFFFFFFFFu && first.cnt > 0u && first.action == 1u) {
+        u64 base = u64(pair) * u64(HH_DK) * u64(width) + u64(v_col);
+        hh_load_s<VTILE, NT>(s_reg, state, base, width, v_col, s_warp, g, t);
+    }
+}
+
+TESSERA_FN void hh_init_tok_step(u32 (&tok_step)[HH_CHUNK], u32 hh, u32 tid) {
+    if (tid < HH_CHUNK) {
+        u32 tk, m;
+        hh_divmod_small(tid, hh, tk, m);
+        if (tk >= HH_MAX_TOKS_CAP) tk = HH_MAX_TOKS_CAP - 1u;
+        tok_step[tid] = (tk << 8u) | m;
+    }
+}
+
+#define HH_FUSED_SIG \
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v, \
+    const float* __restrict__ decay, const float* __restrict__ rate, \
+    const u32* __restrict__ slots, const u32* __restrict__ positions, \
+    const float* state, const u32* __restrict__ scan_buf, \
+    float* __restrict__ out, float* keep, \
+    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store
+#define HH_FUSED_ARGS \
+    q, k, v, decay, rate, slots, positions, state, scan_buf, out, keep, \
+    scale, seqs, heads, kv_heads, width, rows, store
+
+struct HhFusedCtx {
+    u32 pair, head, kh, cid, prev_row, fl;
+    u32 wm, wn, r0, vc, ts_r01, k_step_pack;
+    const SlimChunkDesc64* descs;
+    HhFusedIo cfg;
+};
+
+TESSERA_FN u32 hh_pack_ts_r01(u32 r0, u32 hh) {
+    u32 tk0, m0, tk1, m1;
+    hh_divmod_small(r0, hh, tk0, m0);
+    hh_divmod_small(r0 + 8u, hh, tk1, m1);
+    if (tk0 >= HH_MAX_TOKS_CAP) tk0 = HH_MAX_TOKS_CAP - 1u;
+    if (tk1 >= HH_MAX_TOKS_CAP) tk1 = HH_MAX_TOKS_CAP - 1u;
+    return (tk0 << 8u) | m0 | (tk1 << 24u) | (m1 << 16u);
+}
+
+template <u32 VTILE, u32 NT>
+TESSERA_FN bool hh_fused_enter(
+    SeqSmem64T<VTILE>& seq_sm, u32 (&tok_step)[HH_CHUNK], float s_reg[NT][4],
+    HH_FUSED_SIG, u32 v_base, u32 s_v_off, u32 s_warp, u32 tid, u32 warp, u32 g, u32 t,
+    HhFusedCtx& ctx) {
+    static_assert(VTILE == 16u || VTILE == 32u, "fused WY supports 16 or 32 V columns");
+    ctx.pair = blockIdx.y;
+    u32 seq;
+    hh_divmod_small(ctx.pair, heads, seq, ctx.head);
+    if (seq >= seqs || rows == 0u) return false;
+    ctx.kh = hh_kv_head(heads, kv_heads, ctx.head);
+    TESSERA_PDL_WAIT();
+    if (scan_buf[1] != 0u) {
+        hh_seq_fallback<VTILE, NT>(
+            seq_sm, q, k, v, decay, rate, slots, positions, state, out, keep,
+            scale, heads, kv_heads, width, rows, store, ctx.pair, seq, ctx.head, ctx.kh,
+            v_base, tid, warp, g, t);
+        return false;
+    }
+    ctx.descs = hh_scan_descs(scan_buf, seqs);
+    ctx.cid = hh_scan_heads(scan_buf)[seq];
+    if (ctx.cid == 0xFFFFFFFFu) return false;
+    ctx.cfg = hh_parse_fused_io(q, k, store, scale);
+    ctx.prev_row = 0xFFFFFFFFu;
+    ctx.fl = 0u;
+    u32 wn_shift = (VTILE == 32u) ? 2u : 1u;
+    ctx.wm = warp >> wn_shift;
+    ctx.wn = warp & ((1u << wn_shift) - 1u);
+    ctx.r0 = (ctx.wm << 4u) + g;
+    ctx.vc = (ctx.wn << 3u) + (t << 1u);
+    ctx.ts_r01 = hh_pack_ts_r01(ctx.r0, ctx.cfg.hh);
+    ctx.k_step_pack = hh_make_k_step(tid & 255u, ctx.cfg.hh);
+    hh_init_tok_step(tok_step, ctx.cfg.hh, tid);
+    hh_init_s_reg<VTILE, NT>(
+        s_reg, state, ctx.descs[ctx.cid], ctx.pair, width, v_base + s_v_off, s_warp, g, t);
+    __syncthreads();
+    return true;
+}
+
+TESSERA_FN bool hh_can_prefetch(const SlimChunkDesc64* descs, u32 next_cid, bool k_u4) {
+    return k_u4 && (next_cid != 0xFFFFFFFFu)
+        && (descs[next_cid].dup_r == 0xFFFFFFFFu) && (descs[next_cid].cnt > 1u);
+}
+
+TESSERA_FN void hh_finish_prefetch(bool prefetch_next, u32& fl) {
+    if (prefetch_next) {
+        hh_cp_async_wait<0>();
+        fl = (fl ^ 1u) | 2u;
+    } else {
+        fl &= ~2u;
+    }
+    __syncthreads();
+}
+
+template <u32 VTILE>
+TESSERA_FN void hh_run_dup_chunk(
+    float* out, const SlimChunkDesc64& desc, u32 prev_row, u32 heads, u32 head,
+    u32 width, u32 v_base, bool bf_o, u32 tid, u32& fl) {
+    for (u32 di = 0u; di < desc.cnt; di++) {
+        hh_dup_row<VTILE>(out, desc.row_idx[di], prev_row, heads, head, width, v_base, bf_o, tid);
+    }
+    fl &= ~2u;
+}
+
+template <u32 VTILE, u32 NT>
+TESSERA_FN const SlimChunkDesc64* hh_fused_next_chunk(
+    HhFusedCtx& ctx, float s_reg[NT][4], float* out,
+    u32 heads, u32 width, u32 v_base, u32 tid) {
+    while (ctx.cid != 0xFFFFFFFFu) {
+        const SlimChunkDesc64& desc = ctx.descs[ctx.cid];
+        ctx.cid = desc.next_cid;
+        if (desc.dup_r != 0xFFFFFFFFu) {
+            hh_run_dup_chunk<VTILE>(
+                out, desc, ctx.prev_row, heads, ctx.head, width, v_base,
+                (ctx.cfg.io & 32u) != 0u, tid, ctx.fl);
+            continue;
+        }
+        if (desc.cnt == 0u) return nullptr;
+        ctx.fl |= 16u;
+        ctx.prev_row = desc.row_idx[desc.cnt - 1u];
+        if (desc.action == 2u) hh_zero_s<NT>(s_reg);
+        return &desc;
+    }
+    return nullptr;
+}
+
+template <u32 VTILE, u32 NT>
+TESSERA_FN void hh_fused_exit(
+    const HhFusedCtx& ctx, const float s_reg[NT][4], float* keep,
+    u32 width, u32 v_col, u32 s_warp, u32 g, u32 t, u32 store) {
+    TESSERA_PDL_GO();
+    if ((ctx.fl & 16u) != 0u && (store & 1u) != 0u) {
+        u64 state_base = u64(ctx.pair) * u64(HH_DK) * u64(width) + u64(v_col);
+        hh_store_s<VTILE, NT>(s_reg, keep, state_base, width, v_col, s_warp, g, t);
+    }
+}
+
+template <u32 VTILE, u32 NT>
+TESSERA_FN void hh_run_seq_chunk(
+    SeqSmem64T<VTILE>& seq_sm, float s_reg[NT][4],
+    const float* q, const float* k, const float* v, const float* decay, const float* rate,
+    float* out, float scale, u32 heads, u32 kv_heads, u32 width, u32 hh,
+    u32 head, u32 kh, u32 v_base, const SlimChunkDesc64& desc, u32 io,
+    bool prefetch_next, u32& fl, u32 tid, u32 warp, u32 g, u32 t) {
+    if (prefetch_next) {
+        hh_cp_async_wait<0>();
+        __syncthreads();
+    }
+    fl &= ~2u;
+#pragma unroll 1
+    for (u32 step = 0u; step < desc.cnt; step++) {
+        hh_seq_token<VTILE, NT>(
+            seq_sm, s_reg, q, k, v, decay, rate, out, scale, heads, kv_heads,
+            width, hh, head, kh, v_base, desc.row_idx[step], io, tid, warp, g, t);
+    }
+}
+
+template <bool USE_LDG>
+TESSERA_FN void hh_load_v_pair(
+    const float* v, const u32* row_idx, u32 ts_r01, u32 heads, u32 head, u32 hh,
+    u32 width, u32 r0, u32 v_col, u32 L, bool bf_v, float2& v0, float2& v1) {
+    bool v_in0 = (v_col < width), v_in1 = (v_col + 1u < width);
+    v0 = make_float2(0.0f, 0.0f);
+    v1 = make_float2(0.0f, 0.0f);
+    if (r0 < L && v_in0) {
+        u32 ts0 = ts_r01 & 0xFFFFu, tk0 = ts0 >> 8u, mm0 = ts0 & 255u;
+        u32 ridx0 = USE_LDG ? __ldg(&row_idx[tk0]) : row_idx[tk0];
+        u64 vr0 = ((u64(ridx0) * u64(heads) + u64(head)) * u64(hh) + u64(mm0)) * u64(width) + u64(v_col);
+        v0 = v_in1 ? hh_ld2(v, vr0, bf_v) : make_float2(hh_ld1(v, vr0, bf_v), 0.0f);
+    }
+    if (r0 + 8u < L && v_in0) {
+        u32 ts1 = ts_r01 >> 16u, tk1 = ts1 >> 8u, mm1 = ts1 & 255u;
+        u32 ridx1 = USE_LDG ? __ldg(&row_idx[tk1]) : row_idx[tk1];
+        u64 vr1 = ((u64(ridx1) * u64(heads) + u64(head)) * u64(hh) + u64(mm1)) * u64(width) + u64(v_col);
+        v1 = v_in1 ? hh_ld2(v, vr1, bf_v) : make_float2(hh_ld1(v, vr1, bf_v), 0.0f);
+    }
+}
+
+TESSERA_FN bool hh_eval_rhs(
+    const float (&beta)[HH_CHUNK], const float (&exp_g)[32],
+    const float pk[4], float2 v0, float2 v1,
+    u32 r0, u32 ts_r01, u32 L, bool v_in0, bool v_in1,
+    float rhs[4], float bv[4], u32& proj_exp) {
+    bool bad = false;
+#pragma unroll 1
+    for (u32 half = 0u; half < 2u; half++) {
+        u32 rr = r0 + (half << 3u);
+        u32 tk = ((half == 0u) ? (ts_r01 >> 8u) : (ts_r01 >> 24u)) & 255u;
+        float pk0 = (half == 0u) ? pk[0] : pk[2];
+        float pk1 = (half == 0u) ? pk[1] : pk[3];
+        float vx = (half == 0u) ? v0.x : v1.x;
+        float vy = (half == 0u) ? v0.y : v1.y;
+        float r_x = 0.0f, r_y = 0.0f, bvx = 0.0f, bvy = 0.0f;
+        if (rr < L && v_in0) {
+            float br = beta[rr], eg = exp_g[tk];
+            float be = -br * eg, px = be * pk0;
+            bvx = br * vx;
+            r_x = fmaf(be, pk0, bvx);
+            if (hh_rhs_bad(px, bvx, r_x, proj_exp, half << 1u)) bad = true;
+            if (v_in1) {
+                float py = be * pk1;
+                bvy = br * vy;
+                r_y = fmaf(be, pk1, bvy);
+                if (hh_rhs_bad(py, bvy, r_y, proj_exp, (half << 1u) | 1u)) bad = true;
+            }
+        }
+        if (half == 0u) {
+            rhs[0] = r_x; rhs[1] = r_y; bv[0] = bvx; bv[1] = bvy;
+        } else {
+            rhs[2] = r_x; rhs[3] = r_y; bv[2] = bvx; bv[3] = bvy;
+        }
+    }
+    return bad;
+}
+
+template <bool USE_LDG>
+TESSERA_FN void hh_store_out_rows(
+    float* out, const u32* row_idx, const float pq_reg[4], float scale,
+    u32 heads, u32 head, u32 width, u32 qr0, u32 v_col, u32 cnt, bool bf_o) {
+    if (v_col >= width) return;
+    bool v_in1 = (v_col + 1u < width);
+#pragma unroll
+    for (u32 half = 0u; half < 2u; half++) {
+        u32 rr = qr0 + (half << 3u);
+        if (rr < cnt) {
+            float o0 = pq_reg[half << 1u] * scale;
+            float o1 = pq_reg[(half << 1u) | 1u] * scale;
+            u32 ridx = USE_LDG ? __ldg(&row_idx[rr]) : row_idx[rr];
+            u64 o_off = (u64(ridx) * u64(heads) + u64(head)) * u64(width) + u64(v_col);
+            if (v_in1) hh_st2(out, o_off, o0, o1, bf_o);
+            else hh_st1(out, o_off, o0, bf_o);
+        }
+    }
+}
+
+template <u32 VTILE, u32 NT, bool TWO_PLANE, bool USE_LDG>
+TESSERA_FN void hh_fused_commit_chunk(
+    SeqSmem64T<VTILE>& seq_sm, HhFusedCtx& ctx, float s_reg[NT][4],
+    const SlimChunkDesc64& desc, const u32* out_rows, const float pq_reg[4],
+    const float (&exp_g)[32], u32 a_k, u32 a_u0, u32 a_u1, u32 a_u2,
+    const float* q, const float* k, const float* v, const float* decay, const float* rate,
+    float* out, float scale, u32 heads, u32 kv_heads, u32 width, u32 v_base,
+    bool use_seq, bool prefetch_next, u32 tid, u32 warp, u32 s_warp, u32 lane, u32 g, u32 t) {
+    if (use_seq) {
+        hh_run_seq_chunk<VTILE, NT>(
+            seq_sm, s_reg, q, k, v, decay, rate, out, scale, heads, kv_heads,
+            width, ctx.cfg.hh, ctx.head, ctx.kh, v_base, desc, ctx.cfg.io,
+            prefetch_next, ctx.fl, tid, warp, g, t);
+        return;
+    }
+    u32 cnt = desc.cnt, L = cnt * ctx.cfg.hh;
+    constexpr u32 OUT_WARPS = (VTILE == 32u) ? 8u : 4u;
+    if (warp < OUT_WARPS && (ctx.wm << 4u) < cnt) {
+        hh_store_out_rows<USE_LDG>(
+            out, out_rows, pq_reg, scale, heads, ctx.head, width,
+            ctx.r0, v_base + ctx.vc, cnt, (ctx.cfg.io & 32u) != 0u);
+    }
+    hh_scale_s<NT>(s_reg, exp_g[cnt - 1u]);
+    hh_state_upd_v16<TWO_PLANE>(s_reg, a_k, a_u0, a_u1, a_u2, s_warp, lane, (L + 15u) >> 4u);
+    hh_finish_prefetch(prefetch_next, ctx.fl);
+}
+
 template <u32 VTILE, u32 NT>
 TESSERA_FN bool hh_pack_s0_hilo3(
     u32 dst_hi[VTILE][HH_STRIDE_K], u32 dst_lo[VTILE][HH_STRIDE_K],

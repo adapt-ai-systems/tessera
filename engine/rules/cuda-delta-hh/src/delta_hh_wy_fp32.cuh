@@ -245,6 +245,7 @@ TESSERA_FN void hh_fp32_cq_u_pack(
     __syncthreads();
 }
 
+template <bool TWO_PLANE = false>
 TESSERA_FN void hh_state_upd_v16(
     float s_reg[2][4], u32 a_k, u32 a_ud_hi, u32 a_ud_lo, u32 a_ud_rem,
     u32 warp, u32 lane, u32 k_steps) {
@@ -265,21 +266,31 @@ TESSERA_FN void hh_state_upd_v16(
         u32 ka[4], u0[4];
         hh_ldm4_trans(ka, a_k + (u_row << 8u) + k_off);
         u32 b_off = (((step << 1u) | b_c0) ^ b_sw) << 4u;
-        hh_ldm4(u0, rb_hi + b_off);
-        hh_mma(s_reg[0], ka, u0);
-        hh_mma(s_reg[1], ka, u0 + 2u);
-        hh_ldm4(u0, rb_lo + b_off);
-        hh_mma(s_reg[0], ka, u0);
-        hh_mma(s_reg[1], ka, u0 + 2u);
-        hh_ldm4(u0, rb_rem + b_off);
-        hh_mma(s_reg[0], ka, u0);
-        hh_mma(s_reg[1], ka, u0 + 2u);
+        if constexpr (TWO_PLANE) {
+            u32 u1[4];
+            hh_ldm4(u0, rb_hi + b_off);
+            hh_ldm4(u1, rb_lo + b_off);
+            hh_mma(s_reg[0], ka, u0);
+            hh_mma(s_reg[1], ka, u0 + 2u);
+            hh_mma(s_reg[0], ka, u1);
+            hh_mma(s_reg[1], ka, u1 + 2u);
+        } else {
+            hh_ldm4(u0, rb_hi + b_off);
+            hh_mma(s_reg[0], ka, u0);
+            hh_mma(s_reg[1], ka, u0 + 2u);
+            hh_ldm4(u0, rb_lo + b_off);
+            hh_mma(s_reg[0], ka, u0);
+            hh_mma(s_reg[1], ka, u0 + 2u);
+            hh_ldm4(u0, rb_rem + b_off);
+            hh_mma(s_reg[0], ka, u0);
+            hh_mma(s_reg[1], ka, u0 + 2u);
+        }
     }
 #endif
 }
 
-// Q_MODE: 0 = K@S only, 1 = K@S + Q@S, 2 = split-K.
-template <int Q_MODE>
+// Q_MODE: 0 = K@S, 1 = K+Q, 2 = split-K, 3 = warp<4.
+template <int Q_MODE, bool TWO_PLANE = false>
 TESSERA_FN void hh_gemm_kq_s(
     float pk[4], float pq[4], u32 a_k, u32 a_q, u32 a_s_hi, u32 a_s_lo, u32 a_s_rem,
     u32 mb_k, u32 mb_q, u32 nb, u32 warp, u32 lane) {
@@ -302,23 +313,40 @@ TESSERA_FN void hh_gemm_kq_s(
         u32 b_off = (((step << 1u) | b_c0) ^ b_sw) << 4u;
         hh_ldm4(ka, ak_row + a_off);
         hh_ldm2(fb, bs_hi + b_off);
-        hh_mma(pk, ka, fb);
-        bool do_q = (Q_MODE == 1) || (Q_MODE == 2 && (q_lo ? (step < 4u) : (step >= 4u)));
-        if (do_q) {
-            u32 qa[4];
-            hh_ldm4(qa, aq_row + a_off);
-            hh_mma(pq, qa, fb);
-            hh_ldm2(fb, bs_lo + b_off);
+        bool do_q = (Q_MODE == 1)
+            || (Q_MODE == 3 && warp < 4u)
+            || (Q_MODE == 2 && (q_lo ? (step < 4u) : (step >= 4u)));
+        if constexpr (TWO_PLANE) {
+            u32 fb_lo[2];
+            hh_ldm2(fb_lo, bs_lo + b_off);
             hh_mma(pk, ka, fb);
-            hh_mma(pq, qa, fb);
-            hh_ldm2(fb, bs_rem + b_off);
-            hh_mma(pk, ka, fb);
-            hh_mma(pq, qa, fb);
+            if (do_q) {
+                u32 qa[4];
+                hh_ldm4(qa, aq_row + a_off);
+                hh_mma(pq, qa, fb);
+                hh_mma(pk, ka, fb_lo);
+                hh_mma(pq, qa, fb_lo);
+            } else {
+                hh_mma(pk, ka, fb_lo);
+            }
         } else {
-            hh_ldm2(fb, bs_lo + b_off);
             hh_mma(pk, ka, fb);
-            hh_ldm2(fb, bs_rem + b_off);
-            hh_mma(pk, ka, fb);
+            if (do_q) {
+                u32 qa[4];
+                hh_ldm4(qa, aq_row + a_off);
+                hh_mma(pq, qa, fb);
+                hh_ldm2(fb, bs_lo + b_off);
+                hh_mma(pk, ka, fb);
+                hh_mma(pq, qa, fb);
+                hh_ldm2(fb, bs_rem + b_off);
+                hh_mma(pk, ka, fb);
+                hh_mma(pq, qa, fb);
+            } else {
+                hh_ldm2(fb, bs_lo + b_off);
+                hh_mma(pk, ka, fb);
+                hh_ldm2(fb, bs_rem + b_off);
+                hh_mma(pk, ka, fb);
+            }
         }
     }
 #endif

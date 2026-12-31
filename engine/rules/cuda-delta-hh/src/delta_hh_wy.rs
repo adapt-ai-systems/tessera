@@ -17,16 +17,19 @@ const WY_LOCAL: &[(&str, &str)] = &[
     ("delta_hh_wy_fp32.cuh", include_str!("delta_hh_wy_fp32.cuh")),
     ("delta_hh_wy_v8.cuh", include_str!("delta_hh_wy_v8.cuh")),
     ("delta_hh_wy_v32.cuh", include_str!("delta_hh_wy_v32.cuh")),
+    ("delta_hh_wy_v16f.cuh", include_str!("delta_hh_wy_v16f.cuh")),
 ];
 const WY_BASE_THREADS: usize = 256;
 const WY_SPLIT_THREADS: usize = 384;
 const WY_FUSED_THREADS: usize = 512;
 const WY_FUSED_TILE: usize = 32;
+const WY_FUSED_V16_TILE: usize = 16;
 const WY_SCAN_SMEM: usize = 1_024;
 const WY_PREP_SMEM: usize = 23_680;
 const WY_REC_SMEM_V8: usize = 47_104;
 const WY_REC_SMEM_V16: usize = 47_104;
 const WY_FUSED_SMEM: usize = 68_736;
+const WY_FUSED_V16_SMEM: usize = 48_128;
 const WY_FUSED_L2_BYTES: usize = 24 * 1024 * 1024;
 const WY_DESC_WORDS: usize = 28;
 const WY_PREP_WORDS: usize = 2_884;
@@ -50,8 +53,8 @@ tessera_lower::knob_table! {
     groups = 2, knob 1..=4;
     // 0 = auto, 1 = 8-column tile, 2 = 16-column tile.
     rec_v_tile = 0, knob 0..=2;
-    // 0 = auto, 1 = off, 2 = fused 32-column pass.
-    fused = 0, knob 0..=2;
+    // 0 = auto, 1 = off, 2 = v32, 3 = v16.
+    fused = 0, knob 0..=3;
 }
 
 fn wy_src(groups: usize, threads: usize, entry: &'static str) -> Source {
@@ -72,11 +75,15 @@ fn wy_needs(smem: usize, threads: usize, sm70: bool) -> Needs {
     }
 }
 
-fn wy_fused_needs() -> Needs {
-    Needs {
-        dynamic_shared: WY_FUSED_SMEM,
-        bf16_tile: true,
-        ..needs(Backend::Cuda, 0, WY_FUSED_THREADS)
+fn wy_fused_needs(v_tile: usize) -> Needs {
+    if v_tile == WY_FUSED_TILE {
+        Needs {
+            dynamic_shared: WY_FUSED_SMEM,
+            bf16_tile: true,
+            ..needs(Backend::Cuda, 0, WY_FUSED_THREADS)
+        }
+    } else {
+        wy_needs(WY_FUSED_V16_SMEM, WY_BASE_THREADS, false)
     }
 }
 
@@ -465,17 +472,42 @@ fn wy_rec_launches(k: &CudaDeltaHhWyRec, step: &Step) -> Vec<Launch> {
     guess = GUESS * 0.1,
     accepts = wy_fused_accepts,
     emits = wy_fused_emits,
-    needs = wy_fused_needs(),
+    needs = wy_fused_needs(self.v_tile),
     order = Order::PerConfig,
-    source = wy_src(1, WY_BASE_THREADS, "cuda_delta_hh_wy_fused_v32"),
+    source = wy_fused_src(self),
     launches = wy_fused_launches,
     load = wy_fused_load,
-    load_key = site_load_key(4, &self.site, Keeping::Stores, self.io_flags, WY_FUSED_THREADS),
+    load_key = wy_fused_key(self),
     pdl,
 )]
 struct CudaDeltaHhWyFused {
     site: tessera_sites::Delta,
+    v_tile: usize,
+    groups: usize,
     io_flags: u8,
+}
+
+fn wy_fused_src(k: &CudaDeltaHhWyFused) -> Source {
+    let entry = if k.v_tile == WY_FUSED_TILE {
+        "cuda_delta_hh_wy_fused_v32"
+    } else {
+        "cuda_delta_hh_wy_fused_v16"
+    };
+    wy_src(k.groups, WY_BASE_THREADS, entry)
+}
+
+fn wy_fused_key(k: &CudaDeltaHhWyFused) -> u64 {
+    if k.v_tile == WY_FUSED_TILE {
+        site_load_key(4, &k.site, Keeping::Stores, k.io_flags, WY_FUSED_THREADS)
+    } else {
+        site_load_key(
+            5,
+            &k.site,
+            Keeping::Stores,
+            k.io_flags,
+            (WY_BASE_THREADS, k.groups),
+        )
+    }
 }
 
 fn wy_fused_accepts(k: &CudaDeltaHhWyFused, input: usize, form: &dyn Stored) -> bool {
@@ -487,24 +519,21 @@ fn wy_fused_emits(k: &CudaDeltaHhWyFused, form: &dyn Stored) -> bool {
 }
 
 fn wy_fused_load(k: &CudaDeltaHhWyFused, _: usize) -> Option<Load> {
-    wy_stage_load(
-        &k.site,
-        k.io_flags,
-        [WY_FUSED_TILE, WY_FUSED_THREADS, WY_FUSED_SMEM],
-        120.0,
-        true,
-    )
+    let (threads, smem, held) = if k.v_tile == WY_FUSED_TILE {
+        (WY_FUSED_THREADS, WY_FUSED_SMEM, 120.0)
+    } else {
+        (WY_BASE_THREADS, WY_FUSED_V16_SMEM, 96.0)
+    };
+    wy_stage_load(&k.site, k.io_flags, [k.v_tile, threads, smem], held, true)
 }
 
 fn wy_fused_launches(k: &CudaDeltaHhWyFused, step: &Step) -> Vec<Launch> {
-    wy_stage_launches(
-        &k.site,
-        step,
-        k.io_flags,
-        WY_FUSED_TILE,
-        WY_FUSED_THREADS,
-        false,
-    )
+    let threads = if k.v_tile == WY_FUSED_TILE {
+        WY_FUSED_THREADS
+    } else {
+        WY_BASE_THREADS
+    };
+    wy_stage_launches(&k.site, step, k.io_flags, k.v_tile, threads, false)
 }
 
 fn wy_auto_v8(site: &tessera_sites::Delta, chip: &str) -> bool {
@@ -552,29 +581,38 @@ fn wy_auto_fused(site: &tessera_sites::Delta, io_flags: u8, chip: &str) -> bool 
     (q_bytes + k_bytes + prep_bytes) > WY_FUSED_L2_BYTES as f64
 }
 
-fn wy_can_fuse(
+fn wy_fused_tile(
     site: &tessera_sites::Delta,
     io_flags: u8,
     wy: WyTune,
     chip: &str,
     sm70: bool,
-) -> bool {
-    if sm70 || site.width > WY_MAX_FUSED_WIDTH {
-        return false;
+) -> Option<usize> {
+    if sm70 {
+        return None;
     }
-    let smem_ok = Platform::preset("cuda", chip)
-        .is_none_or(|p| p.limits.dynamic_group_bytes >= WY_FUSED_SMEM);
-    if !smem_ok {
-        return false;
-    }
+    let plat = Platform::preset("cuda", chip);
+    let can_v32 = || {
+        site.width <= WY_MAX_FUSED_WIDTH
+            && plat
+                .as_ref()
+                .is_none_or(|p| p.limits.dynamic_group_bytes >= WY_FUSED_SMEM)
+    };
+    let can_v16 = || {
+        site.width <= WY_MAX_WIDTH
+            && plat.as_ref().is_none_or(|p| {
+                p.limits.group_bytes.max(p.limits.dynamic_group_bytes) >= WY_FUSED_V16_SMEM
+            })
+    };
     match wy.fused() {
-        2 => true,
-        1 => false,
-        _ => {
-            wy.rec_v_tile() == 0
-                && wy.wy_threads() <= (WY_BASE_THREADS + WY_SPLIT_THREADS) / 2
-                && wy_auto_fused(site, io_flags, chip)
-        }
+        3 => can_v16().then_some(WY_FUSED_V16_TILE),
+        2 => can_v32().then_some(WY_FUSED_TILE),
+        1 => None,
+        _ => (wy.rec_v_tile() == 0
+            && wy.wy_threads() <= (WY_BASE_THREADS + WY_SPLIT_THREADS) / 2
+            && can_v32()
+            && wy_auto_fused(site, io_flags, chip))
+        .then_some(WY_FUSED_TILE),
     }
 }
 
@@ -648,24 +686,39 @@ fn wy_drafts(
         .checked_add(max_chunks.checked_mul(WY_DESC_WORDS)?)?;
     let _ = scan_words.checked_mul(4)?;
 
-    if wy_can_fuse(&site, io_flags, wy, chip, sm70) {
-        let tiles = site.width.div_ceil(WY_FUSED_TILE);
+    if let Some(v_tile) = wy_fused_tile(&site, io_flags, wy, chip, sm70) {
+        let tiles = site.width.div_ceil(v_tile);
         if tiles > WY_MAX_GRID_X {
             return None;
         }
+        let threads = if v_tile == WY_FUSED_TILE {
+            WY_FUSED_THREADS
+        } else {
+            WY_BASE_THREADS
+        };
+        let groups = if v_tile == WY_FUSED_TILE {
+            1
+        } else {
+            wy.groups().min(2)
+        };
         let _ = site
             .seqs
             .checked_mul(site.heads)?
             .checked_mul(tiles)?
-            .checked_mul(WY_FUSED_THREADS)?;
+            .checked_mul(threads)?;
         let scan = CudaDeltaHhWyScan {
             site,
             max_toks,
             max_chunks,
-            groups: 1,
+            groups,
             sm70,
         };
-        let fused = CudaDeltaHhWyFused { site, io_flags };
+        let fused = CudaDeltaHhWyFused {
+            site,
+            v_tile,
+            groups,
+            io_flags,
+        };
         let d0 = Draft::new(scan, vec![reads[5], reads[6]], scan_words);
         let mut rec_reads = reads;
         let kept = rec_reads.pop()?;

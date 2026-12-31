@@ -99,135 +99,58 @@ TESSERA_FN bool hh_invert_check_512(
 
 // Fused 32-column single-pass Householder WY recurrence.
 extern "C" __global__ __launch_bounds__(HH_V32_THREADS, CDH_WY_GROUPS) void cuda_delta_hh_wy_fused_v32(
-    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
-    const float* __restrict__ decay, const float* __restrict__ rate,
-    const u32* __restrict__ slots, const u32* __restrict__ positions,
-    const float* state, const u32* __restrict__ scan_buf,
-    float* __restrict__ out, float* keep,
-    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
-    u32 pair = blockIdx.y;
-    u32 seq, head;
-    hh_divmod_small(pair, heads, seq, head);
-    if (seq >= seqs || rows == 0u) return;
-
+    HH_FUSED_SIG) {
     u32 v_base = blockIdx.x * HH_V32_TILE;
     u32 tid = threadIdx.x;
     u32 warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
     u32 kw = warp & 7u, vw = warp >> 3u;
-    u32 kh, gqa_grp, tmp;
-    hh_divmod_small(heads, kv_heads, gqa_grp, tmp);
-    hh_divmod_small(head, gqa_grp, kh, tmp);
 
     extern __shared__ __align__(128) u8 sm_raw[];
     FusedSmem64V32& sm = *reinterpret_cast<FusedSmem64V32*>(sm_raw);
 
-    TESSERA_PDL_WAIT();
-    if (scan_buf[1] != 0u) {
-        hh_seq_fallback<HH_V32_TILE, HH_V32_NT>(
-            sm.w.seq, q, k, v, decay, rate, slots, positions, state, out, keep,
-            scale, heads, kv_heads, width, rows, store, pair, seq, head, kh,
-            v_base, tid, warp, g, t);
+    HhFusedCtx ctx;
+    float s_reg[HH_V32_NT][4];
+    if (!hh_fused_enter<HH_V32_TILE, HH_V32_NT>(
+            sm.w.seq, sm.tok_step, s_reg, HH_FUSED_ARGS,
+            v_base, vw << 4u, kw, tid, warp, g, t, ctx)) {
         return;
     }
 
-    const u32* seq_head = hh_scan_heads(scan_buf);
-    const SlimChunkDesc64* descs = hh_scan_descs(scan_buf, seqs);
-    u32 cid = seq_head[seq];
-    if (cid == 0xFFFFFFFFu) return;
-
-    u32 io = (store >> 1u) & 63u, hh = store >> 8u;
-    bool bf_q = (io & 1u) != 0u, bf_k = (io & 2u) != 0u;
-    bool bf_v = (io & 4u) != 0u, bf_d = (io & 8u) != 0u, bf_b = (io & 16u) != 0u;
-    bool k_u4 = bf_k && ((reinterpret_cast<u64>(k) & 15ull) == 0ull);
-    bool q_u4 = bf_q && ((reinterpret_cast<u64>(q) & 15ull) == 0ull);
-    bool scale_bad = !(fabsf(scale) <= 64.0f);
-
-    if (tid < HH_CHUNK) {
-        u32 tk, m;
-        hh_divmod_small(tid, hh, tk, m);
-        if (tk >= HH_MAX_TOKS_CAP) tk = HH_MAX_TOKS_CAP - 1u;
-        sm.tok_step[tid] = (tk << 8u) | m;
-    }
-
-    u32 wm = warp >> 2u, wn = warp & 3u;
-    u32 r0 = (wm << 4u) + g, vc = (wn << 3u) + (t << 1u);
-    u32 ts_r01;
-    {
-        u32 tk0, m0, tk1, m1;
-        hh_divmod_small(r0, hh, tk0, m0);
-        hh_divmod_small(r0 + 8u, hh, tk1, m1);
-        if (tk0 >= HH_MAX_TOKS_CAP) tk0 = HH_MAX_TOKS_CAP - 1u;
-        if (tk1 >= HH_MAX_TOKS_CAP) tk1 = HH_MAX_TOKS_CAP - 1u;
-        ts_r01 = (tk0 << 8u) | m0 | (tk1 << 24u) | (m1 << 16u);
-    }
-    u32 k_step_pack = hh_make_k_step(tid & 255u, hh);
-
-    float s_reg[HH_V32_NT][4];
-    hh_zero_s<HH_V32_NT>(s_reg);
-    u32 prev_row = 0xFFFFFFFFu;
-    // Flags: stage (bit 0), k_ready (bit 1), loaded (bit 4).
-    u32 fl = 0u;
-
-    if (descs[cid].dup_r == 0xFFFFFFFFu && descs[cid].cnt > 0u && descs[cid].action == 1u) {
-        u64 state_base = u64(pair) * u64(HH_DK) * u64(width) + u64(v_base + (vw << 4u));
-        hh_load_s<HH_V32_TILE, HH_V32_NT>(
-            s_reg, state, state_base, width, v_base + (vw << 4u), kw, g, t);
-    }
-
-    while (cid != 0xFFFFFFFFu) {
-        const SlimChunkDesc64& desc = descs[cid];
+    const HhFusedIo cfg = ctx.cfg;
+    while (const SlimChunkDesc64* dp = hh_fused_next_chunk<HH_V32_TILE, HH_V32_NT>(
+               ctx, s_reg, out, heads, width, v_base, tid)) {
+        const SlimChunkDesc64& desc = *dp;
         u32 cnt = desc.cnt;
-        u32 action = desc.action;
-        u32 dup_r = desc.dup_r;
-        u32 next_cid = desc.next_cid;
-
-        if (dup_r != 0xFFFFFFFFu) {
-            for (u32 di = 0u; di < cnt; di++) {
-                hh_dup_row<HH_V32_TILE>(out, desc.row_idx[di], prev_row, heads, head, width,
-                                        v_base, (io & 32u) != 0u, tid);
-            }
-            fl &= ~2u;
-            cid = next_cid;
-            continue;
-        }
-        if (cnt == 0u) break;
-
-        fl |= 16u;
-        prev_row = desc.row_idx[cnt - 1u];
-        if (action == 2u) {
-            hh_zero_s<HH_V32_NT>(s_reg);
-        }
-
-        u32 L = cnt * hh;
-        bool use_seq = (cnt <= 1u) || scale_bad;
+        u32 L = cnt * cfg.hh;
+        bool use_seq = (cnt <= 1u) || cfg.scale_bad;
         bool prefetch_next = false;
 
         float pq_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float rhs00 = 0.0f, rhs01 = 0.0f, rhs10 = 0.0f, rhs11 = 0.0f;
-        float bv00 = 0.0f, bv01 = 0.0f, bv10 = 0.0f, bv11 = 0.0f;
+        float rhs_v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float bv_v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         u32 proj_exp = 0u;
 
         if (!use_seq) {
-            u32 stage = fl & 1u;
+            u32 stage = ctx.fl & 1u;
             if (tid < cnt) sm.row_idx[tid] = desc.row_idx[tid];
             __syncthreads();
 
             if (tid < 256u) {
-                if ((fl & 2u) == 0u && k_u4) {
-                    rec_issue_k_async(sm.buf_k[stage], desc.row_idx, k_step_pack,
-                                      k, kv_heads, kh, hh, L, tid);
+                if ((ctx.fl & 2u) == 0u && cfg.k_u4) {
+                    rec_issue_k_async(sm.buf_k[stage], desc.row_idx, ctx.k_step_pack,
+                                      k, kv_heads, ctx.kh, cfg.hh, L, tid);
                 }
-                if (q_u4) {
-                    rec_issue_q_async(sm.w.s1.buf_q, desc.row_idx, q, kv_heads, kh, cnt, tid);
+                if (cfg.q_u4) {
+                    rec_issue_q_async(sm.w.s1.buf_q, desc.row_idx, q, kv_heads, ctx.kh, cnt, tid);
                 }
             }
             bool bad = prep_scan_decay_rate(
-                sm, decay, rate, heads, head, cnt, hh, L, bf_d, bf_b, warp, lane);
-            if ((!k_u4 && (fl & 2u) == 0u) || !q_u4) {
+                sm, decay, rate, heads, ctx.head, cnt, cfg.hh, L, cfg.bf_d, cfg.bf_b, warp, lane);
+            if ((!cfg.k_u4 && (ctx.fl & 2u) == 0u) || !cfg.q_u4) {
                 bad |= hh_load_qk_sync(
                     sm.buf_k[stage], sm.w.s1.buf_q, sm.row_idx, sm.tok_step,
-                    q, k, kv_heads, kh, cnt, hh, L, bf_q, bf_k,
-                    !k_u4 && (fl & 2u) == 0u, !q_u4, tid);
+                    q, k, kv_heads, ctx.kh, cnt, cfg.hh, L, cfg.bf_q, cfg.bf_k,
+                    !cfg.k_u4 && (ctx.fl & 2u) == 0u, !cfg.q_u4, tid);
             }
             // Pack S into 3 BF16 planes while async copies land.
             {
@@ -246,29 +169,23 @@ extern "C" __global__ __launch_bounds__(HH_V32_THREADS, CDH_WY_GROUPS) void cuda
                     }
                 }
             }
-            if (k_u4 || q_u4) hh_cp_async_wait<0>();
+            if (cfg.k_u4 || cfg.q_u4) hh_cp_async_wait<0>();
             __syncthreads();
-            if (k_u4 || q_u4) {
-                bad |= hh_check_qk_async(sm.buf_k[stage], sm.w.s1.buf_q, cnt, L, k_u4, q_u4, tid);
+            if (cfg.k_u4 || cfg.q_u4) {
+                bad |= hh_check_qk_async(
+                    sm.buf_k[stage], sm.w.s1.buf_q, cnt, L, cfg.k_u4, cfg.q_u4, tid);
             }
             if (__syncthreads_or(bad ? 1 : 0) != 0) use_seq = true;
         }
 
         if (!use_seq) {
-            u32 stage = fl & 1u;
-            float2 v0 = make_float2(0.0f, 0.0f), v1 = make_float2(0.0f, 0.0f);
-            bool v_in0 = (v_base + vc < width);
-            bool v_in1 = (v_base + vc + 1u < width);
-            if (r0 < L && v_in0) {
-                u32 ts0 = ts_r01 & 0xFFFFu, tk0 = ts0 >> 8u, mm0 = ts0 & 255u;
-                u64 v_row0 = ((u64(sm.row_idx[tk0]) * u64(heads) + u64(head)) * u64(hh) + u64(mm0)) * u64(width) + u64(v_base + vc);
-                v0 = v_in1 ? hh_ld2(v, v_row0, bf_v) : make_float2(hh_ld1(v, v_row0, bf_v), 0.0f);
-            }
-            if (r0 + 8u < L && v_in0) {
-                u32 ts1 = ts_r01 >> 16u, tk1 = ts1 >> 8u, mm1 = ts1 & 255u;
-                u64 v_row1 = ((u64(sm.row_idx[tk1]) * u64(heads) + u64(head)) * u64(hh) + u64(mm1)) * u64(width) + u64(v_base + vc);
-                v1 = v_in1 ? hh_ld2(v, v_row1, bf_v) : make_float2(hh_ld1(v, v_row1, bf_v), 0.0f);
-            }
+            u32 stage = ctx.fl & 1u;
+            float2 v0, v1;
+            bool v_in0 = (v_base + ctx.vc < width);
+            bool v_in1 = (v_base + ctx.vc + 1u < width);
+            hh_load_v_pair<false>(
+                v, sm.row_idx, ctx.ts_r01, heads, ctx.head, cfg.hh, width,
+                ctx.r0, v_base + ctx.vc, L, cfg.bf_v, v0, v1);
 
             float pk[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             u32 a_k = hh_smem_addr(&sm.buf_k[stage][0][0]);
@@ -279,7 +196,7 @@ extern "C" __global__ __launch_bounds__(HH_V32_THREADS, CDH_WY_GROUPS) void cuda
                 hh_smem_addr(&sm.w.s1.sub.p1.buf_s[0][0][0]),
                 hh_smem_addr(&sm.w.s1.sub.p1.buf_s[1][0][0]),
                 hh_smem_addr(&sm.w.s1.sub.p1.buf_s[2][0][0]),
-                wm << 4u, qm_s1, wn << 3u, warp, lane);
+                ctx.wm << 4u, qm_s1, ctx.wn << 3u, warp, lane);
             if (warp >= 8u) {
                 sm.w.s1.sub.p1.qs_part[warp - 8u][lane][0] = pq_reg[0];
                 sm.w.s1.sub.p1.qs_part[warp - 8u][lane][1] = pq_reg[1];
@@ -287,32 +204,8 @@ extern "C" __global__ __launch_bounds__(HH_V32_THREADS, CDH_WY_GROUPS) void cuda
                 sm.w.s1.sub.p1.qs_part[warp - 8u][lane][3] = pq_reg[3];
             }
 
-            bool bad = false;
-#pragma unroll 1
-            for (u32 half = 0u; half < 2u; half++) {
-                u32 rr = r0 + (half << 3u);
-                u32 tk = ((half == 0u) ? (ts_r01 >> 8u) : (ts_r01 >> 24u)) & 255u;
-                float pk0 = (half == 0u) ? pk[0] : pk[2];
-                float pk1 = (half == 0u) ? pk[1] : pk[3];
-                float vx = (half == 0u) ? v0.x : v1.x;
-                float vy = (half == 0u) ? v0.y : v1.y;
-                float r_x = 0.0f, r_y = 0.0f, bvx = 0.0f, bvy = 0.0f;
-                if (rr < L && v_in0) {
-                    float br = sm.beta[rr], eg = sm.exp_g[tk];
-                    float be = -br * eg, px = be * pk0;
-                    bvx = br * vx;
-                    r_x = fmaf(be, pk0, bvx);
-                    if (hh_rhs_bad(px, bvx, r_x, proj_exp, half << 1u)) bad = true;
-                    if (v_in1) {
-                        float py = be * pk1;
-                        bvy = br * vy;
-                        r_y = fmaf(be, pk1, bvy);
-                        if (hh_rhs_bad(py, bvy, r_y, proj_exp, (half << 1u) | 1u)) bad = true;
-                    }
-                }
-                if (half == 0u) { rhs00 = r_x; rhs01 = r_y; bv00 = bvx; bv01 = bvy; }
-                else { rhs10 = r_x; rhs11 = r_y; bv10 = bvx; bv11 = bvy; }
-            }
+            bool bad = hh_eval_rhs(
+                sm.beta, sm.exp_g, pk, v0, v1, ctx.r0, ctx.ts_r01, L, v_in0, v_in1, rhs_v, bv_v, proj_exp);
             if (__syncthreads_or(bad ? 1 : 0) != 0) use_seq = true;
             if (!use_seq) {
                 if (warp < 8u) {
@@ -339,14 +232,14 @@ extern "C" __global__ __launch_bounds__(HH_V32_THREADS, CDH_WY_GROUPS) void cuda
                         p_mb = 0u; p_nb = 0u; p_run = true;
                     } else if (warp == 11u) {
                         p_mb = 0u; p_nb = 16u;
-                        p_run = (16u < L && 16u < 16u * hh);
+                        p_run = (16u < L && 16u < 16u * cfg.hh);
                         p_dual = (cnt > 16u && 16u < L);
                     } else if (warp == 12u) {
                         p_mb = 0u; p_nb = 32u;
-                        p_run = (32u < L && 32u < 16u * hh);
+                        p_run = (32u < L && 32u < 16u * cfg.hh);
                     } else if (warp == 13u) {
                         if (cnt > 16u) { p_mb = 16u; p_nb = 0u; p_run = true; }
-                        else { p_mb = 0u; p_nb = 48u; p_run = (48u < L && 48u < 16u * hh); }
+                        else { p_mb = 0u; p_nb = 48u; p_run = (48u < L && 48u < 16u * cfg.hh); }
                     } else if (warp == 14u) {
                         p_mb = 16u; p_nb = 32u; p_run = (cnt > 16u && 32u < L);
                     } else {
@@ -360,8 +253,8 @@ extern "C" __global__ __launch_bounds__(HH_V32_THREADS, CDH_WY_GROUPS) void cuda
                 }
                 __syncthreads();
                 // buf_s, qs_part, and buf_q are now dead.
-                *reinterpret_cast<float2*>(&sm.w.s1.sub.prep.rhs[r0][vc]) = make_float2(rhs00, rhs01);
-                *reinterpret_cast<float2*>(&sm.w.s1.sub.prep.rhs[r0 + 8u][vc]) = make_float2(rhs10, rhs11);
+                *reinterpret_cast<float2*>(&sm.w.s1.sub.prep.rhs[ctx.r0][ctx.vc]) = make_float2(rhs_v[0], rhs_v[1]);
+                *reinterpret_cast<float2*>(&sm.w.s1.sub.prep.rhs[ctx.r0 + 8u][ctx.vc]) = make_float2(rhs_v[2], rhs_v[3]);
                 hh_build_decay_mat(sm.w.s1.sub.prep.decay_mat, sm.g_tok, cnt, tid, HH_V32_THREADS);
                 __syncthreads();
 
@@ -388,12 +281,11 @@ extern "C" __global__ __launch_bounds__(HH_V32_THREADS, CDH_WY_GROUPS) void cuda
         }
 
         if (!use_seq) {
-            prefetch_next = k_u4 && (next_cid != 0xFFFFFFFFu)
-                && (descs[next_cid].dup_r == 0xFFFFFFFFu) && (descs[next_cid].cnt > 1u);
+            prefetch_next = hh_can_prefetch(ctx.descs, ctx.cid, cfg.k_u4);
             if (prefetch_next && tid < 256u) {
-                const SlimChunkDesc64& nd = descs[next_cid];
-                rec_issue_k_async(sm.buf_k[(fl & 1u) ^ 1u], nd.row_idx, k_step_pack,
-                                  k, kv_heads, kh, hh, nd.cnt * hh, tid);
+                const SlimChunkDesc64& nd = ctx.descs[ctx.cid];
+                rec_issue_k_async(sm.buf_k[(ctx.fl & 1u) ^ 1u], nd.row_idx, ctx.k_step_pack,
+                                  k, kv_heads, ctx.kh, cfg.hh, nd.cnt * cfg.hh, tid);
             }
             // Phase 2: exact FP32 U = T @ rhs across 512 threads.
             u32 p_row = (warp << 1u) | (lane >> 4u);
@@ -440,8 +332,9 @@ extern "C" __global__ __launch_bounds__(HH_V32_THREADS, CDH_WY_GROUPS) void cuda
 
             bool bad_u = hh_check_pack_u<HH_V32_TILE, false>(
                 sm.w.s234.sub.p34.u_f32, sm.w.s234.sub.p34.tmp.u_peak, sm.w.s234.sub.p34.u_hilo,
-                sm.exp_last, r0, vc, (wn << 3u) + g, t, ts_r01, proj_exp,
-                bv00, bv01, bv10, bv11, L, v_base + vc < width, v_base + vc + 1u < width);
+                sm.exp_last, ctx.r0, ctx.vc, (ctx.wn << 3u) + g, t, ctx.ts_r01, proj_exp,
+                bv_v[0], bv_v[1], bv_v[2], bv_v[3], L,
+                v_base + ctx.vc < width, v_base + ctx.vc + 1u < width);
             if (__syncthreads_or(bad_u ? 1 : 0) != 0) use_seq = true;
         }
 
@@ -452,7 +345,7 @@ extern "C" __global__ __launch_bounds__(HH_V32_THREADS, CDH_WY_GROUPS) void cuda
             bool has_b = (cnt > 16u) && (warp < cnt - 16u);
             float oa = 0.0f, pa = 0.0f, ob = 0.0f, pb = 0.0f;
             if (has_a) {
-                u32 lim = (r_a + 1u) * hh;
+                u32 lim = (r_a + 1u) * cfg.hh;
 #pragma unroll 4
                 for (u32 c = 0u; c < lim; c++) {
                     float cv = sm.w.s234.cq[r_a][c];
@@ -464,7 +357,7 @@ extern "C" __global__ __launch_bounds__(HH_V32_THREADS, CDH_WY_GROUPS) void cuda
                 sm.w.s234.sub.p34.tmp.o.cq_p[r_a][lane] = pa;
             }
             if (has_b) {
-                u32 lim = (r_b + 1u) * hh;
+                u32 lim = (r_b + 1u) * cfg.hh;
 #pragma unroll 4
                 for (u32 c = 0u; c < lim; c++) {
                     float cv = sm.w.s234.cq[r_b][c];
@@ -481,71 +374,24 @@ extern "C" __global__ __launch_bounds__(HH_V32_THREADS, CDH_WY_GROUPS) void cuda
             if (warp < 8u) {
                 bad_o = hh_add_cq_check<HH_V32_TILE>(
                     pq_reg, sm.w.s234.sub.p34.tmp.o.cq_o, sm.w.s234.sub.p34.tmp.o.cq_p,
-                    warp >> 2u, g, vc, cnt, v_base, width);
+                    warp >> 2u, g, ctx.vc, cnt, v_base, width);
             }
             if (__syncthreads_or(bad_o ? 1 : 0) != 0) use_seq = true;
         }
 
-        if (use_seq) {
-            if (prefetch_next) {
-                hh_cp_async_wait<0>();
-                __syncthreads();
-            }
-            fl &= ~2u;
-#pragma unroll 1
-            for (u32 step = 0u; step < cnt; step++) {
-                hh_seq_token<HH_V32_TILE, HH_V32_NT>(
-                    sm.w.seq, s_reg, q, k, v, decay, rate, out, scale, heads, kv_heads,
-                    width, hh, head, kh, v_base, desc.row_idx[step], io, tid, warp, g, t);
-            }
-            cid = next_cid;
-            continue;
-        }
-
-        if (warp < 8u && ((warp >> 2u) << 4u) < cnt) {
-            bool bf_o = (io & 32u) != 0u;
-            u32 qr0 = ((warp >> 2u) << 4u) + g;
-#pragma unroll 1
-            for (u32 half = 0u; half < 2u; half++) {
-                u32 rr = qr0 + (half << 3u);
-                float o0 = (half == 0u) ? pq_reg[0] : pq_reg[2];
-                float o1 = (half == 0u) ? pq_reg[1] : pq_reg[3];
-                if (rr < cnt && v_base + vc < width) {
-                    u64 o_off = (u64(sm.row_idx[rr]) * u64(heads) + u64(head)) * u64(width) + u64(v_base + vc);
-                    if (v_base + vc + 1u < width) hh_st2(out, o_off, o0 * scale, o1 * scale, bf_o);
-                    else hh_st1(out, o_off, o0 * scale, bf_o);
-                }
-            }
-        }
-
-        hh_scale_s<HH_V32_NT>(s_reg, sm.exp_g[cnt - 1u]);
-        {
-            u32 u_off = (vw << 4u);
-            hh_state_upd_v16(
-                s_reg,
-                hh_smem_addr(&sm.buf_k[fl & 1u][0][0]),
-                hh_smem_addr(&sm.w.s234.sub.p34.u_hilo[0][u_off][0]),
-                hh_smem_addr(&sm.w.s234.sub.p34.u_hilo[1][u_off][0]),
-                hh_smem_addr(&sm.w.s234.sub.p34.u_hilo[2][u_off][0]),
-                kw, lane, (L + 15u) >> 4u);
-        }
-        if (prefetch_next) {
-            hh_cp_async_wait<0>();
-            fl = (fl ^ 1u) | 2u;
-        } else {
-            fl &= ~2u;
-        }
-        __syncthreads();
-
-        cid = next_cid;
+        u32 u_off = vw << 4u;
+        hh_fused_commit_chunk<HH_V32_TILE, HH_V32_NT, false, false>(
+            sm.w.seq, ctx, s_reg, desc, sm.row_idx, pq_reg, sm.exp_g,
+            hh_smem_addr(&sm.buf_k[ctx.fl & 1u][0][0]),
+            hh_smem_addr(&sm.w.s234.sub.p34.u_hilo[0][u_off][0]),
+            hh_smem_addr(&sm.w.s234.sub.p34.u_hilo[1][u_off][0]),
+            hh_smem_addr(&sm.w.s234.sub.p34.u_hilo[2][u_off][0]),
+            q, k, v, decay, rate, out, scale, heads, kv_heads, width, v_base,
+            use_seq, prefetch_next, tid, warp, kw, lane, g, t);
     }
 
-    TESSERA_PDL_GO();
-    if ((fl & 16u) != 0u && (store & 1u) != 0u) {
-        u64 state_base = u64(pair) * u64(HH_DK) * u64(width) + u64(v_base + (vw << 4u));
-        hh_store_s<HH_V32_TILE, HH_V32_NT>(
-            s_reg, keep, state_base, width, v_base + (vw << 4u), kw, g, t);
-    }
+    hh_fused_exit<HH_V32_TILE, HH_V32_NT>(
+        ctx, s_reg, keep, width, v_base + (vw << 4u), kw, g, t, store);
 }
 
 #endif

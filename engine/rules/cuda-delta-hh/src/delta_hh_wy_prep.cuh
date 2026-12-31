@@ -619,8 +619,14 @@ TESSERA_FN void hh_gemm_ab_k128(
 #endif
 }
 
-template <u32 B, u32 V>
-TESSERA_FN void hh_invert_merge(float (&L)[HH_CHUNK][HH_CHUNK], u32 cnt, u32 tid) {
+template <bool TF_SW>
+TESSERA_FN u32 hh_sw64_inv(u32 r, u32 c) {
+    return TF_SW ? (c ^ ((r & 7u) << 2u)) : hh_sw64_f(r, c);
+}
+
+template <u32 B, u32 V, bool TF_SW = false, bool CHECK_BAD = false, bool SYNC_END = true>
+TESSERA_FN void hh_invert_merge(
+    float (&L)[HH_CHUNK][HH_CHUNK], u32 cnt, u32 tid, bool* bad = nullptr) {
     constexpr u32 TP = B * (B / V);
     u32 p = tid / TP, loc = tid % TP;
     u32 cb = p * (B * 2u), rb = cb + B;
@@ -631,16 +637,16 @@ TESSERA_FN void hh_invert_merge(float (&L)[HH_CHUNK][HH_CHUNK], u32 cnt, u32 tid
 #pragma unroll
         for (u32 j = 0u; j < V; j++) z[j] = 0.0f;
         for (u32 kk = 0u; kk <= lr; kk++) {
-            float a = L[rb + lr][hh_sw64_f(rb + lr, rb + kk)];
+            float a = L[rb + lr][hh_sw64_inv<TF_SW>(rb + lr, rb + kk)];
             u32 rkk = rb + kk;
 #pragma unroll
             for (u32 j = 0u; j < V; j++) {
-                z[j] = fmaf(a, L[rkk][hh_sw64_f(rkk, cb + lc0 + j)], z[j]);
+                z[j] = fmaf(a, L[rkk][hh_sw64_inv<TF_SW>(rkk, cb + lc0 + j)], z[j]);
             }
         }
 #pragma unroll
         for (u32 j = 0u; j < V; j++) {
-            L[cb + lr][hh_sw64_f(cb + lr, rb + lc0 + j)] = -z[j];
+            L[cb + lr][hh_sw64_inv<TF_SW>(cb + lr, rb + lc0 + j)] = -z[j];
         }
     }
     __syncthreads();
@@ -650,18 +656,21 @@ TESSERA_FN void hh_invert_merge(float (&L)[HH_CHUNK][HH_CHUNK], u32 cnt, u32 tid
 #pragma unroll
         for (u32 j = 0u; j < V; j++) tv[j] = 0.0f;
         for (u32 kk = lc; kk < B; kk++) {
-            float b = L[cb + kk][hh_sw64_f(cb + kk, cb + lc)];
+            float b = L[cb + kk][hh_sw64_inv<TF_SW>(cb + kk, cb + lc)];
 #pragma unroll
             for (u32 j = 0u; j < V; j++) {
-                tv[j] = fmaf(L[cb + lr0 + j][hh_sw64_f(cb + lr0 + j, rb + kk)], b, tv[j]);
+                tv[j] = fmaf(L[cb + lr0 + j][hh_sw64_inv<TF_SW>(cb + lr0 + j, rb + kk)], b, tv[j]);
             }
         }
 #pragma unroll
         for (u32 j = 0u; j < V; j++) {
-            L[rb + lr0 + j][hh_sw64_f(rb + lr0 + j, cb + lc)] = tv[j];
+            L[rb + lr0 + j][hh_sw64_inv<TF_SW>(rb + lr0 + j, cb + lc)] = tv[j];
+            if constexpr (CHECK_BAD) {
+                if (rb + lr0 + j < cnt && !(fabsf(tv[j]) <= 16.0f)) *bad = true;
+            }
         }
     }
-    __syncthreads();
+    if constexpr (SYNC_END) __syncthreads();
 }
 
 template <bool WIDE512 = false>
@@ -700,8 +709,9 @@ TESSERA_FN void hh_build_decay_mat(
     }
 }
 
-TESSERA_FN void prep_write_l_block(
-    float (&L_mat)[HH_CHUNK][HH_CHUNK], const float (&dmat)[HH_MAX_TOKS_CAP][32],
+template <bool TF_SW = false, typename DecayFn>
+TESSERA_FN void prep_write_l_fn(
+    float (&L_mat)[HH_CHUNK][HH_CHUNK], DecayFn decay_fn,
     const u32 (&tok_step)[HH_CHUNK], const float (&beta)[HH_CHUNK],
     u32 mb, u32 nb, u32 L, u32 g, u32 t, const float kk[2][4], bool& bad) {
     u32 r0 = mb + g, r1 = r0 + 8u;
@@ -716,17 +726,26 @@ TESSERA_FN void prep_write_l_block(
                        (c1 == r0 && !(br0 * k01 >= -1.0f && br0 * k01 <= 2.5f)))) bad = true;
         if (r1 < L && ((c0 == r1 && !(br1 * k10 >= -1.0f && br1 * k10 <= 2.5f)) ||
                        (c1 == r1 && !(br1 * k11 >= -1.0f && br1 * k11 <= 2.5f)))) bad = true;
-        float l00 = (r0 < L && c0 < r0) ? (br0 * dmat[tr0][tc0] * k00) : 0.0f;
-        float l01 = (r0 < L && c1 < r0) ? (br0 * dmat[tr0][tc1] * k01) : 0.0f;
-        float l10 = (r1 < L && c0 < r1) ? (br1 * dmat[tr1][tc0] * k10) : 0.0f;
-        float l11 = (r1 < L && c1 < r1) ? (br1 * dmat[tr1][tc1] * k11) : 0.0f;
+        float l00 = (r0 < L && c0 < r0) ? (br0 * decay_fn(tr0, tc0) * k00) : 0.0f;
+        float l01 = (r0 < L && c1 < r0) ? (br0 * decay_fn(tr0, tc1) * k01) : 0.0f;
+        float l10 = (r1 < L && c0 < r1) ? (br1 * decay_fn(tr1, tc0) * k10) : 0.0f;
+        float l11 = (r1 < L && c1 < r1) ? (br1 * decay_fn(tr1, tc1) * k11) : 0.0f;
         if (!(fabsf(l00) <= 4.0f && fabsf(l01) <= 4.0f && fabsf(l10) <= 4.0f && fabsf(l11) <= 4.0f))
             bad = true;
-        L_mat[r0][hh_sw64_f(r0, c0)] = l00;
-        L_mat[r0][hh_sw64_f(r0, c1)] = l01;
-        L_mat[r1][hh_sw64_f(r1, c0)] = l10;
-        L_mat[r1][hh_sw64_f(r1, c1)] = l11;
+        L_mat[r0][hh_sw64_inv<TF_SW>(r0, c0)] = l00;
+        L_mat[r0][hh_sw64_inv<TF_SW>(r0, c1)] = l01;
+        L_mat[r1][hh_sw64_inv<TF_SW>(r1, c0)] = l10;
+        L_mat[r1][hh_sw64_inv<TF_SW>(r1, c1)] = l11;
     }
+}
+
+TESSERA_FN void prep_write_l_block(
+    float (&L_mat)[HH_CHUNK][HH_CHUNK], const float (&dmat)[HH_MAX_TOKS_CAP][32],
+    const u32 (&tok_step)[HH_CHUNK], const float (&beta)[HH_CHUNK],
+    u32 mb, u32 nb, u32 L, u32 g, u32 t, const float kk[2][4], bool& bad) {
+    prep_write_l_fn<false>(
+        L_mat, [&](u32 tr, u32 tc) { return dmat[tr][tc]; },
+        tok_step, beta, mb, nb, L, g, t, kk, bad);
 }
 
 TESSERA_FN void prep_write_cq_pack(

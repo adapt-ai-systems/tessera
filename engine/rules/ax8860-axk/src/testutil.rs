@@ -4,7 +4,7 @@ use ax_sim::exec::{ADDRESS_UNIT, Chip, Kernel, Memory};
 use ax_tinyc::asm::{parse, write_axmodel};
 use std::collections::HashMap;
 use tessera_gpukit::{backend::Backend, platform::Asked, platform::Platform};
-use tessera_graph::{DimName, Graph};
+use tessera_graph::{DimName, Graph, Role};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Device, Extent, Limits, Pins, Plan, Slot, Source, lower};
@@ -161,8 +161,13 @@ impl<'a> Parity<'a> {
         inputs
     }
 
-    /// Launches steps from `rules`. Returns the relative RMS error.
-    pub fn step(&mut self, sizes: &[(DimName, u64)], inputs: &[Tensor], rules: &[&str]) -> f64 {
+    /// Launches steps from `rules`. Returns chip and reference outputs.
+    pub fn outputs(
+        &mut self,
+        sizes: &[(DimName, u64)],
+        inputs: &[Tensor],
+        rules: &[&str],
+    ) -> Vec<[Tensor; 2]> {
         let plan = lower(self.planned, 0, sizes, &self.device).unwrap();
         let used: Vec<_> = plan.steps.iter().map(|s| s.rule).collect();
         assert_eq!(used, rules);
@@ -177,25 +182,88 @@ impl<'a> Parity<'a> {
         }
         let got = self.board.run(&plan, &weights, &given);
         let want = run_kept(self.graph, &weights, &mut self.store, 0, &given).unwrap();
-        let mut most = 0.0f64;
-        for ((bytes, out), want) in got.iter().zip(&plan.outputs).zip(&want) {
-            let Ok(want) = want.floats() else {
-                assert_eq!(bytes, want.bytes());
-                continue;
+        let mut pairs = Vec::new();
+        for ((bytes, out), want) in got.iter().zip(&plan.outputs).zip(want) {
+            let got = match want.floats() {
+                Ok(_) => Tensor::f32(want.shape.to_vec(), out.slot.form.unpack_all(bytes)),
+                Err(_) => {
+                    let mut got = Tensor::zeros(want.shape.to_vec(), want.dtype());
+                    got.bytes_mut().copy_from_slice(bytes);
+                    got
+                }
             };
-            let (mut error, mut signal) = (0.0f64, 0.0f64);
-            for (g, w) in out.slot.form.unpack_all(bytes).iter().zip(want) {
-                error += f64::from(g - w).powi(2);
-                signal += f64::from(*w).powi(2);
+            pairs.push([got, want]);
+        }
+        pairs
+    }
+
+    /// Launches steps from `rules`. Returns the relative RMS error.
+    pub fn step(&mut self, sizes: &[(DimName, u64)], inputs: &[Tensor], rules: &[&str]) -> f64 {
+        let mut most = 0.0f64;
+        for [got, want] in self.outputs(sizes, inputs, rules) {
+            match (got.floats(), want.floats()) {
+                (Ok(got), Ok(want)) => most = most.max(rms_error(got, want)),
+                _ => assert_eq!(got.bytes(), want.bytes()),
             }
-            assert!(
-                error.is_finite() && signal > 0.0,
-                "the output is not usable"
-            );
-            most = most.max((error / signal).sqrt());
         }
         most
     }
+}
+
+/// Prefills 9 rows, then decodes. Returns the largest logit error.
+pub fn decode(g: &Graph, pins: Pins) -> f64 {
+    use DimName::{Context, Rows, Seqs};
+    let mut parity = Parity::new(g, pins);
+    let mut most = 0.0f64;
+    // Rows go to 3 slots in turn.
+    for (first, rows) in [(0u32, 9u32), (9, 1), (10, 2)] {
+        let sizes = [(Seqs, 4), (Rows, rows.into()), (Context, 16)];
+        let plan = lower(g, 0, &sizes, &parity.device).unwrap();
+        let rules: Vec<&str> = plan.steps.iter().map(|s| s.rule).collect();
+        let foreign = rules.iter().find(|r| !r.starts_with("ax8860_"));
+        assert_eq!(foreign, None, "{rules:?}");
+        let mut x = parity.inputs(&sizes);
+        for (t, port) in x.iter_mut().zip(&g.entries[0].inputs) {
+            let place: fn(u32) -> u32 = match port.role {
+                Role::Positions => |r| r / 3,
+                Role::Slots => |r| r % 3,
+                _ => continue,
+            };
+            *t = Tensor::u32(t.shape.clone(), (first..first + rows).map(place).collect());
+        }
+        let outputs = parity.outputs(&sizes, &x, &rules);
+        let [[tokens, _], [logits, want]] = outputs.try_into().unwrap();
+        let logits = logits.floats().unwrap();
+        most = most.max(rms_error(logits, want.floats().unwrap()));
+        // Near ties can pick other tokens than the reference.
+        let width = logits.len() / rows as usize;
+        for (row, token) in tokens.indices().unwrap().into_iter().enumerate() {
+            let row = &logits[row * width..][..width];
+            let mut best = 0;
+            for (at, &value) in row.iter().enumerate() {
+                if value > row[best] {
+                    best = at;
+                }
+            }
+            assert_eq!(token, best, "the first largest logit");
+        }
+    }
+    most
+}
+
+/// The RMS error of `got`, relative to `want`.
+fn rms_error(got: &[f32], want: &[f32]) -> f64 {
+    assert_eq!(got.len(), want.len(), "the outputs have other sizes");
+    let (mut error, mut signal) = (0.0f64, 0.0f64);
+    for (g, w) in got.iter().zip(want) {
+        error += f64::from(g - w).powi(2);
+        signal += f64::from(*w).powi(2);
+    }
+    assert!(
+        error.is_finite() && signal > 0.0,
+        "the output is not usable"
+    );
+    (error / signal).sqrt()
 }
 
 /// Pins for bf16 weights and bf16 rows between steps.

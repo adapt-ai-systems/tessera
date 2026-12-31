@@ -18,4 +18,4 @@ pub use compile::{
 };
 pub use hw::{HwProfile, pad_ddr_stride};
 pub use primitives::{HELPER_FILES, Primitive, PrimitiveCategory, QWEN4_RESIDENT, read_kernel};
-pub use spec::{CommandSpec, KernelKnobs, ParamValue, ResidentSpec};
+pub use spec::{CommandSpec, KNOB_KERNEL, KernelKnobs, ParamValue, ResidentSpec};

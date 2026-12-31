@@ -11,6 +11,7 @@ param limit = 10.0
 param up_buffers = 4 in 1..=64
 param down_buffers = 2 in 1..=16
 param joined = 10 in [1, 2, 4, 5, 8, 10, 20]
+param apart = 0 in [0, 1]
 param param_buffers = 16 in 1..=1024
 param rounds = 2 in 0..=8
 param rank = 0 in 0..=(1 << rounds) - 1
@@ -61,10 +62,11 @@ segment {
     buffer ws[buffers] u8[2, passes, 32 * 128 * 2]
     let sets = products / joined
     let dbufs = min(down_buffers, sets)
+    let need_sums = groups > 1 || (apart == 1 && mine > 1)
     buffer d[dbufs] fp4[joined * 128, most * 128]
     buffer ds[dbufs] u8[joined, most, 4 * 128 * 2]
     buffer inner[groups] bf16[batch, most * 128]
-    buffer sums[(groups > 1) * products + (groups == 1)] fp32[sum_rows, 128]
+    buffer sums[need_sums * products + (1 - need_sums)] fp32[sum_rows, 128]
     buffer out bf16[batch, hidden]
     buffer params[param_buffers] u8[512 + most * 4 * 128 * 2]
     for g in 0..groups {
@@ -109,29 +111,63 @@ segment {
         }
         for set in 0..sets {
             let dat = set % dbufs
-            for i in 0..here {
-                let slice = core * mine + g * most + i
-                d[dat][:, 128 * i..+128] = load down[slice][joined * 128 * set..+joined * 128, :] on sdma[set % 2]
-                ds[dat][:, i, :] = load down_scales[slice][joined * set..+joined, :] on sdma[set % 2]
+            if apart == 0 {
+                for i in 0..here {
+                    let slice = core * mine + g * most + i
+                    d[dat][:, 128 * i..+128] = load down[slice][joined * 128 * set..+joined * 128, :] on sdma[set % 2]
+                    ds[dat][:, i, :] = load down_scales[slice][joined * set..+joined, :] on sdma[set % 2]
+                }
+                for j in 0..joined {
+                    let p = set * joined + j
+                    let ps = params[p % param_buffers][..512 + here * 4 * 128 * 2]
+                    ps[:] = dau.add_zeros(ds[dat][j, ..here, :])
+                    let ws = d[dat][128 * j..+128, ..128 * here]
+                    let from = inner[g][:, ..128 * here]
+                    let unit = p % 4
+                    if groups == 1 {
+                        out[:, 128 * p..+128] = conv.nvfp4(from, ws, ps) on conv[unit]
+                    }
+                    if groups > 1 && g == 0 {
+                        sums[p][:] = conv.nvfp4.first(from, ws, ps) on conv[unit]
+                    }
+                    if g > 0 && g < groups - 1 {
+                        sums[p][:] = conv.nvfp4.middle(from, ws, ps) on conv[unit]
+                    }
+                    if g > 0 && g == groups - 1 {
+                        out[:, 128 * p..+128] = conv.nvfp4.last(from, ws, ps, sums[p]) on conv[unit]
+                    }
+                }
             }
-            for j in 0..joined {
-                let p = set * joined + j
-                let ps = params[p % param_buffers][..512 + here * 4 * 128 * 2]
-                ps[:] = dau.add_zeros(ds[dat][j, ..here, :])
-                let ws = d[dat][128 * j..+128, ..128 * here]
-                let from = inner[g][:, ..128 * here]
-                let unit = p % 4
-                if groups == 1 {
-                    out[:, 128 * p..+128] = conv.nvfp4(from, ws, ps) on conv[unit]
+            if apart == 1 {
+                let da = fp4[most, joined * 128, 128] of d[dat]
+                let dsa = u8[most, joined, 4 * 128 * 2] of ds[dat]
+                for i in 0..here {
+                    let slice = core * mine + g * most + i
+                    da[i, :, :] = load down[slice][joined * 128 * set..+joined * 128, :] on sdma[set % 2]
+                    dsa[i, :, :] = load down_scales[slice][joined * set..+joined, :] on sdma[set % 2]
                 }
-                if groups > 1 && g == 0 {
-                    sums[p][:] = conv.nvfp4.first(from, ws, ps) on conv[unit]
-                }
-                if g > 0 && g < groups - 1 {
-                    sums[p][:] = conv.nvfp4.middle(from, ws, ps) on conv[unit]
-                }
-                if g > 0 && g == groups - 1 {
-                    out[:, 128 * p..+128] = conv.nvfp4.last(from, ws, ps, sums[p]) on conv[unit]
+                for i in 0..here {
+                    let idx = g * most + i
+                    let from = inner[g][:, 128 * i..+128]
+                    for j in 0..joined {
+                        let p = set * joined + j
+                        let ps = params[(p * most + i) % param_buffers][..512 + 4 * 128 * 2]
+                        ps[:] = dau.add_zeros(dsa[i, j, :])
+                        let ws = da[i, 128 * j..+128, :]
+                        let unit = p % 4
+                        if mine == 1 {
+                            out[:, 128 * p..+128] = conv.nvfp4(from, ws, ps) on conv[unit]
+                        }
+                        if mine > 1 && idx == 0 {
+                            sums[p][:] = conv.nvfp4.first(from, ws, ps) on conv[unit]
+                        }
+                        if idx > 0 && idx < mine - 1 {
+                            sums[p][:] = conv.nvfp4.middle(from, ws, ps) on conv[unit]
+                        }
+                        if mine > 1 && idx == mine - 1 {
+                            out[:, 128 * p..+128] = conv.nvfp4.last(from, ws, ps, sums[p]) on conv[unit]
+                        }
+                    }
                 }
             }
         }

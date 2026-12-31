@@ -168,6 +168,7 @@ fn split_cmd(
         .param("up_buffers", p.up_buffers)
         .param("down_buffers", p.down_buffers)
         .param("joined", p.joined)
+        .param("apart", u32::from(knobs.split_experts_apart))
         .param("rounds", p.rounds);
     if p.rounds > 0 {
         cmd = cmd
@@ -659,10 +660,11 @@ impl ModelArchConfig {
         {
             let up_b = up_buffers.unwrap_or(knobs.up_buffers);
             let dn_b = down_buffers.unwrap_or(knobs.down_buffers);
-            for (alias, slices) in [("experts_lo", slices_lo), ("experts_hi", slices_hi)] {
+            let (lo, hi, eff_joined) = knobs.split_tier(batch, slices_lo, slices_hi, joined);
+            for (alias, slices) in [("experts_lo", lo), ("experts_hi", hi)] {
                 let p = SplitParams {
                     slices,
-                    joined,
+                    joined: eff_joined,
                     up_buffers: up_b,
                     down_buffers: dn_b,
                     rounds,

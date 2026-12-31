@@ -2672,6 +2672,7 @@ dependencies = [
  "open-ax8860-sim 0.5.0",
  "open-ax8860-tinyc 0.5.0",
  "tessera-ax8860",
+ "tessera-ax8860-kernels",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-lower",

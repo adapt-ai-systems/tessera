@@ -1,8 +1,11 @@
 //! Structured resident bundle AST, commands, and runtime tuning knobs.
 
 use crate::primitives::Primitive;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+
+/// Registered Tessera knob kernel namespace for AX8860P resident bundles.
+pub const KNOB_KERNEL: &str = "ax8860_resident";
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -50,6 +53,16 @@ impl HashBuf {
         }
     }
 
+    pub(crate) fn write_opt_usize(&mut self, v: Option<usize>) {
+        match v {
+            Some(x) => {
+                self.write_bool(true);
+                self.write_u64(x as u64);
+            }
+            None => self.write_bool(false),
+        }
+    }
+
     pub(crate) const fn finish(self) -> u64 {
         self.0
     }
@@ -68,10 +81,21 @@ pub struct KernelKnobs {
     pub compressed: bool,
     pub command_group: Option<u32>,
     pub joined: u32,
+    pub split_experts_apart: bool,
+    pub tier_exp_lo: Option<usize>,
+    pub tier_exp_hi: Option<usize>,
+    pub tier_exp_joined: Option<usize>,
+    pub tier_exp_overrides: BTreeMap<usize, (usize, usize, usize)>,
+    pub prefill_chunk_rows: usize,
+    pub resident_refresh_secs: u64,
+    pub engram_ram_cache: bool,
+    pub engram_cache_mib: Option<usize>,
 }
 
 impl Default for KernelKnobs {
     fn default() -> Self {
+        let batch_buckets = vec![1, 4, 8, 16];
+        let max_batch = batch_buckets.iter().copied().max().unwrap_or(1) as usize;
         Self {
             n_cores: 4,
             buffers: 4,
@@ -79,15 +103,103 @@ impl Default for KernelKnobs {
             down_buffers: 2,
             c2c_channels: 2,
             program_bytes: None,
-            batch_buckets: vec![1, 4, 8, 16],
+            batch_buckets,
             compressed: false,
             command_group: None,
             joined: 2,
+            split_experts_apart: false,
+            tier_exp_lo: None,
+            tier_exp_hi: None,
+            tier_exp_joined: None,
+            tier_exp_overrides: BTreeMap::new(),
+            prefill_chunk_rows: max_batch * 128,
+            resident_refresh_secs: 20,
+            engram_ram_cache: false,
+            engram_cache_mib: None,
         }
     }
 }
 
+fn valid_split_joined(j: usize) -> bool {
+    matches!(j, 1 | 2 | 4 | 5 | 8 | 10 | 20)
+}
+
 impl KernelKnobs {
+    /// Builds `KernelKnobs` from a standard Tessera knob lookup closure.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<u64>) -> Result<Self, String> {
+        let mut out = Self::default();
+        if let Some(v) = get("n_cores") {
+            out.n_cores = v as u32;
+        }
+        if let Some(v) = get("buffers") {
+            out.buffers = v as u32;
+        }
+        if let Some(v) = get("up_buffers") {
+            out.up_buffers = v as u32;
+        }
+        if let Some(v) = get("down_buffers") {
+            out.down_buffers = v as u32;
+        }
+        if let Some(v) = get("c2c_channels") {
+            out.c2c_channels = v as u32;
+        }
+        if let Some(v) = get("program_bytes") {
+            out.program_bytes = Some(v as u32);
+        }
+        if let Some(v) = get("compressed") {
+            out.compressed = v != 0;
+        }
+        if let Some(v) = get("command_group") {
+            out.command_group = Some(v as u32);
+        }
+        if let Some(v) = get("joined") {
+            out.joined = v as u32;
+        }
+        if let Some(v) = get("split_experts_apart") {
+            out.split_experts_apart = v != 0;
+        }
+        if let Some(v) = get("tier_exp_lo") {
+            out.tier_exp_lo = Some(v as usize);
+        }
+        if let Some(v) = get("tier_exp_hi") {
+            out.tier_exp_hi = Some(v as usize);
+        }
+        if let Some(v) = get("tier_exp_joined") {
+            out.tier_exp_joined = Some(v as usize);
+        }
+        if let Some(v) = get("prefill_chunk_rows") {
+            out.prefill_chunk_rows = v as usize;
+        }
+        if let Some(v) = get("resident_refresh_secs") {
+            out.resident_refresh_secs = v;
+        }
+        if let Some(v) = get("engram_ram_cache") {
+            out.engram_ram_cache = v != 0;
+        }
+        if let Some(v) = get("engram_cache_mib") {
+            out.engram_cache_mib = Some(v as usize);
+        }
+        out.validate()?;
+        Ok(out)
+    }
+
+    /// Resolves `(slices_lo, slices_hi, joined)` for a batch tier.
+    pub fn split_tier(
+        &self,
+        batch: u32,
+        def_lo: u32,
+        def_hi: u32,
+        def_joined: u32,
+    ) -> (u32, u32, u32) {
+        if let Some(&(lo, hi, j)) = self.tier_exp_overrides.get(&(batch as usize)) {
+            return (lo as u32, hi as u32, j as u32);
+        }
+        let lo = self.tier_exp_lo.map_or(def_lo, |v| v as u32);
+        let hi = self.tier_exp_hi.map_or(def_hi, |v| v as u32);
+        let j = self.tier_exp_joined.map_or(def_joined, |v| v as u32);
+        (lo, hi, j)
+    }
+
     /// Validates knob ranges against AX8860P hardware constraints.
     pub fn validate(&self) -> Result<(), String> {
         if self.n_cores != 1 && self.n_cores != 4 {
@@ -121,6 +233,41 @@ impl KernelKnobs {
         if self.batch_buckets.is_empty() || self.batch_buckets.contains(&0) {
             return Err("batch_buckets must contain positive batch sizes".into());
         }
+        if let Some(lo) = self.tier_exp_lo
+            && lo == 0
+        {
+            return Err("tier_exp_lo must be positive".into());
+        }
+        if let Some(hi) = self.tier_exp_hi
+            && hi == 0
+        {
+            return Err("tier_exp_hi must be positive".into());
+        }
+        if let Some(j) = self.tier_exp_joined
+            && !valid_split_joined(j)
+        {
+            return Err(format!(
+                "tier_exp_joined {j} not in [1, 2, 4, 5, 8, 10, 20]"
+            ));
+        }
+        for (&batch, &(lo, hi, j)) in &self.tier_exp_overrides {
+            if batch == 0 || lo == 0 || hi == 0 || !valid_split_joined(j) {
+                return Err(format!(
+                    "invalid tier_exp_overrides entry {batch}: ({lo}, {hi}, {j})"
+                ));
+            }
+        }
+        if self.prefill_chunk_rows == 0 {
+            return Err("prefill_chunk_rows must be positive".into());
+        }
+        if self.resident_refresh_secs == 0 {
+            return Err("resident_refresh_secs must be positive".into());
+        }
+        if let Some(mib) = self.engram_cache_mib
+            && mib == 0
+        {
+            return Err("engram_cache_mib must be positive".into());
+        }
         Ok(())
     }
 
@@ -136,6 +283,21 @@ impl KernelKnobs {
         h.write_bool(self.compressed);
         h.write_opt(self.command_group);
         h.write_u32(self.joined);
+        h.write_bool(self.split_experts_apart);
+        h.write_opt_usize(self.tier_exp_lo);
+        h.write_opt_usize(self.tier_exp_hi);
+        h.write_opt_usize(self.tier_exp_joined);
+        h.write_u64(self.tier_exp_overrides.len() as u64);
+        for (&b, &(lo, hi, j)) in &self.tier_exp_overrides {
+            h.write_u64(b as u64);
+            h.write_u64(lo as u64);
+            h.write_u64(hi as u64);
+            h.write_u64(j as u64);
+        }
+        h.write_u64(self.prefill_chunk_rows as u64);
+        h.write_u64(self.resident_refresh_secs);
+        h.write_bool(self.engram_ram_cache);
+        h.write_opt_usize(self.engram_cache_mib);
         h.finish()
     }
 }

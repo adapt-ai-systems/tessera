@@ -264,6 +264,35 @@ fn compile_ds41_buckets() {
             );
         }
     }
+    let mut apart_knobs = ds_knobs.clone();
+    apart_knobs.split_experts_apart = true;
+    apart_knobs.tier_exp_overrides.insert(4, (40, 48, 8));
+    assert_ne!(apart_knobs.knobs_hash(), ds_knobs.knobs_hash());
+    let apart_spec = ds.build_spec(4, 0, &apart_knobs).expect("apart spec");
+    assert!(apart_spec.render().contains("apart = 1"));
+    assert!(apart_spec.render().contains("slices = 48"));
+    let apart_bundle = compile_resident(&apart_spec).expect("compile apart");
+    assert_eq!(apart_bundle.residency.reloads, 0);
+    let parsed = KernelKnobs::from_lookup(|k| match k {
+        "split_experts_apart" => Some(1),
+        "tier_exp_lo" => Some(48),
+        "prefill_chunk_rows" => Some(4096),
+        "resident_refresh_secs" => Some(30),
+        "engram_ram_cache" => Some(1),
+        "engram_cache_mib" => Some(2048),
+        _ => None,
+    })
+    .expect("from_lookup");
+    assert!(parsed.split_experts_apart && parsed.engram_ram_cache);
+    assert_eq!(parsed.split_tier(1, 32, 36, 10), (48, 36, 10));
+    assert_eq!(
+        (
+            parsed.prefill_chunk_rows,
+            parsed.resident_refresh_secs,
+            parsed.engram_cache_mib
+        ),
+        (4096, 30, Some(2048))
+    );
 }
 
 #[test]

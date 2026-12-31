@@ -43,7 +43,9 @@ fn tp(g: &Graph, ranks: usize) -> Graph {
     sharded.unwrap().graph.wired(DType::F32)
 }
 
-fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usize, ranks: usize) {
+/// `counts` has delta, sparse and MoE layers.
+fn check_cuda_plan(cfg: &Config, counts: [usize; 3], ranks: usize, wy: &[&str]) {
+    let [want_gdp, want_dsa, want_moe] = counts;
     let g = stepper::<Moe>(cfg);
     let _ = tessera_graph::trim(&g, 0).expect("trim mistral5 stepper");
     let dev = sm_121(Pins::all(BF16_FORM));
@@ -65,8 +67,9 @@ fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usi
     }
     let pf1 = lower(&g, 0, &[(Seqs, 1), (Rows, 256), (Context, 4096)], &dev).unwrap();
     assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_scan_v2"), want_gdp);
-    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_prep"), want_gdp);
-    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_v16_v2"), want_gdp);
+    for entry in wy {
+        assert_eq!(entry_count(&pf1, entry), want_gdp, "{entry}");
+    }
     assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy"), 0);
     let sh = tp(&g, ranks);
     let coal = coalesce_moe_sums(&sh, ranks);
@@ -108,8 +111,10 @@ fn sp_wide_residual_plan() {
 
 #[test]
 fn cuda_fast_paths() {
-    check_cuda_plan(&Config::nano(1, 4096), 32, 8, 28, 2);
-    check_cuda_plan(&Config::flash(1, 4096), 40, 12, 36, 4);
+    let split = ["cuda_delta_hh_wy_prep", "cuda_delta_hh_wy_v16_v2"];
+    check_cuda_plan(&Config::nano(1, 4096), [32, 8, 28], 2, &split);
+    let fused = ["cuda_delta_hh_wy_fused_v32"];
+    check_cuda_plan(&Config::flash(1, 4096), [40, 12, 36], 4, &fused);
 }
 
 #[test]

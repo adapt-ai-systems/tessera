@@ -1635,38 +1635,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc8a3ea5ed63728c39d1b299db0aff4563cd14758e6cf1a5d75fecc6e4e13b07"
 
 [[package]]
-name = "open-ax8860-client"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc8a3ea5ed63728c39d1b299db0aff4563cd14758e6cf1a5d75fecc6e4e13b07"
-
-[[package]]
 name = "open-ax8860-sim"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc657281d459690913a9a4f5af057f8e4adb510735bb8f0fdf60fef5c3e1e6c0"
 dependencies = [
- "open-ax8860-client 0.5.0",
- "open-ax8860-tinyc 0.5.0",
-]
-
-[[package]]
-name = "open-ax8860-sim"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc657281d459690913a9a4f5af057f8e4adb510735bb8f0fdf60fef5c3e1e6c0"
-dependencies = [
- "open-ax8860-client 0.7.0",
- "open-ax8860-tinyc 0.7.0",
-]
-
-[[package]]
-name = "open-ax8860-tinyc"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd967a19207e4bf22054f4f7c1ab1ceec4ecee0a1bcf6e6e14a8c6180c17d217"
-dependencies = [
- "flatbuffers",
+ "open-ax8860-client",
+ "open-ax8860-tinyc",
 ]
 
 [[package]]
@@ -2649,8 +2624,8 @@ name = "tessera-ax8860"
 version = "0.1.0"
 dependencies = [
  "libc",
- "open-ax8860-sim 0.5.0",
- "open-ax8860-tinyc 0.5.0",
+ "open-ax8860-sim",
+ "open-ax8860-tinyc",
  "serde_json",
  "tessera-ax8860-kernels",
  "tessera-gpukit",
@@ -2661,16 +2636,16 @@ dependencies = [
 name = "tessera-ax8860-kernels"
 version = "0.1.0"
 dependencies = [
- "open-ax8860-sim 0.7.0",
- "open-ax8860-tinyc 0.7.0",
+ "open-ax8860-sim",
+ "open-ax8860-tinyc",
 ]
 
 [[package]]
 name = "tessera-ax8860-linear"
 version = "0.1.0"
 dependencies = [
- "open-ax8860-sim 0.5.0",
- "open-ax8860-tinyc 0.5.0",
+ "open-ax8860-sim",
+ "open-ax8860-tinyc",
  "tessera-ax8860",
  "tessera-ax8860-kernels",
  "tessera-gpukit",
@@ -3875,7 +3850,7 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
- "open-ax8860-tinyc 0.5.0",
+ "open-ax8860-tinyc",
  "serde_json",
  "tessera-dl",
  "tessera-platform",

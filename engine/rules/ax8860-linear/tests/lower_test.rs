@@ -125,26 +125,15 @@ fn stitches_two_stages() {
 
 #[test]
 fn resident_knobs_registered() {
-    use tessera_ax8860_linear::knobs::read_knobs;
-    use tessera_lower::{Knobs, find_knob};
-    assert!(find_knob("ax8860_resident", "split_experts_apart").is_some());
-    let mut k = Knobs::default();
-    let specs = "ax8860_resident:split_experts_apart=apart \
-        ax8860_resident:tier_exp_lo=64,rows=4..16 \
-        ax8860_resident:prefill_chunk_rows=4096 \
-        ax8860_resident:resident_refresh_secs=30 \
-        ax8860_resident:engram_ram_cache=on \
-        ax8860_resident:engram_cache_mib=8192";
-    for s in specs.split_whitespace() {
-        k.parse(s).unwrap();
-    }
-    let b1 = read_knobs(&k, Some(1), "ax8860p").unwrap();
-    let b8 = read_knobs(&k, Some(8), "ax8860p").unwrap();
+    assert!(tessera_lower::find_knob("ax8860_resident", "split_experts_apart").is_some());
+    let mut k = tessera_lower::Knobs::default();
+    let s = "split_experts_apart=apart tier_exp_lo=64,rows=4..16 prefill_chunk_rows=4096 \
+             resident_refresh_secs=30 engram_ram_cache=on engram_cache_mib=8192";
+    s.split_whitespace()
+        .for_each(|i| k.parse(&format!("ax8860_resident:{i}")).unwrap());
+    let b1 = tessera_ax8860_linear::knobs::read_knobs(&k, Some(1), "ax8860p").unwrap();
+    let b8 = tessera_ax8860_linear::knobs::read_knobs(&k, Some(8), "ax8860p").unwrap();
     assert!(b1.split_experts_apart && b1.engram_ram_cache && b1.tier_exp_lo.is_none());
-    assert_eq!(b8.tier_exp_lo, Some(64));
-    assert_eq!(b8.prefill_chunk_rows, 4096);
-    assert_eq!(
-        (b8.resident_refresh_secs, b8.engram_cache_mib),
-        (30, Some(8192))
-    );
+    assert!(b8.tier_exp_lo == Some(64) && b8.prefill_chunk_rows == 4096);
+    assert!(b8.resident_refresh_secs == 30 && b8.engram_cache_mib == Some(8192));
 }

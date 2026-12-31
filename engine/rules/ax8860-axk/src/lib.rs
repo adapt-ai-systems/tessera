@@ -2,7 +2,7 @@
 
 mod kernel;
 mod source;
-#[cfg(feature = "testutil")]
+#[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
 
 pub use kernel::{AxKernel, LACKS, is_bf16};

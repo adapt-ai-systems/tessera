@@ -2635,6 +2635,7 @@ version = "0.1.0"
 dependencies = [
  "open-ax8860-sim",
  "open-ax8860-tinyc",
+ "tessera-ax8860-axk",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",

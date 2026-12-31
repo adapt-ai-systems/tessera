@@ -22,3 +22,6 @@ tessera-graph = { workspace = true }
 tessera-interp = { workspace = true, optional = true }
 tessera-lower = { workspace = true }
 tessera-testkit = { workspace = true, optional = true }
+
+[dev-dependencies]
+tessera-ax8860-axk = { path = ".", features = ["testutil"] }

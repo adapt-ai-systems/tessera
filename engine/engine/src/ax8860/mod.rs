@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tessera_ax8860_ds41::turbo_host::{Ds41TurboCluster, TurboHostCfg};
 use tessera_ax8860_ds41::turbo_proto::COMM_C2C;
 use tessera_engine_batch::{Host, ends};
@@ -31,6 +32,32 @@ pub type AxBatch<'a> = tessera_engine_batch::Batch<'a, AxEngine>;
 /// Parked answers awaiting an AX8860P cluster reload.
 pub type AxParked = tessera_engine_batch::Parked<AxEngine>;
 
+/// Active AX8860P clusters tracked for clean SIGINT shutdown.
+type ClusterSlot = Arc<Mutex<Option<Ds41TurboCluster>>>;
+type ClusterWeak = Weak<Mutex<Option<Ds41TurboCluster>>>;
+
+fn active_clusters() -> &'static Mutex<Vec<ClusterWeak>> {
+    static ACTIVE: OnceLock<Mutex<Vec<ClusterWeak>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Closes active AX8860P clusters and GPU runtimes before exit.
+pub fn close_gpu(settings: &Settings) -> Result<(), String> {
+    let list = {
+        let mut guard = active_clusters().lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    for weak in list {
+        if let Some(slot) = weak.upgrade() {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut cluster) = guard.take() {
+                cluster.shutdown();
+            }
+        }
+    }
+    tessera_run::close_gpu(settings)
+}
+
 /// Configuration for opening an AX8860P serving engine.
 #[derive(Clone, Debug)]
 pub struct AxConfig {
@@ -41,6 +68,7 @@ pub struct AxConfig {
     pub max_layers: Option<usize>,
     pub c2c_channels: u8,
     pub mtp: bool,
+    pub mtp_steps: usize,
     pub profile: bool,
 }
 
@@ -91,18 +119,29 @@ pub(crate) fn order_picks(rows: &[Row], preds: &[(usize, u32)]) -> Result<Vec<u3
 
 /// Four-chip AX8860P cluster implementing `Hooks` and `Host`.
 pub struct AxEngine {
-    cluster: Ds41TurboCluster,
+    cluster: ClusterSlot,
     runner: Box<dyn Run>,
+    n_layers: usize,
+    eos_id: u32,
     max_batch: usize,
     max_seq: usize,
     mtp: bool,
     spec_buf: Vec<VecDeque<(u32, usize, u32)>>,
 }
 
+impl Drop for AxEngine {
+    fn drop(&mut self) {
+        let mut guard = self.cluster.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut cluster) = guard.take() {
+            cluster.shutdown();
+        }
+    }
+}
+
 impl AxEngine {
     /// Streams weights over 4-chip HDMA and starts on-chip workers.
     pub fn open(cfg: &AxConfig) -> Result<Self, Error> {
-        let max_batch = cfg.max_batch.clamp(1, 8);
+        let max_batch = cfg.max_batch.clamp(1, 16);
         let max_seq = cfg.max_seq.max(64);
         let host_cfg = TurboHostCfg {
             model_dir: cfg.model_dir.clone(),
@@ -119,20 +158,31 @@ impl AxEngine {
             debug_layer0: false,
             profile: cfg.profile,
             mtp: cfg.mtp,
+            mtp_steps: cfg.mtp_steps,
             worker_threads: 12,
             cache_dir: String::from("/tmp/tessera-ds41-cache"),
         };
         let cluster = Ds41TurboCluster::start(&host_cfg).map_err(ax_err)?;
+        let n_layers = cluster.n_layers();
+        let eos_id = cluster.eos_token_id();
+        let mtp = cfg.mtp && cluster.has_mtp();
+        let slot: ClusterSlot = Arc::new(Mutex::new(Some(cluster)));
+        {
+            let mut list = active_clusters().lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|w| w.strong_count() > 0);
+            list.push(Arc::downgrade(&slot));
+        }
         let host_settings = Settings {
             backend: Pick::Host,
             ..Settings::default()
         };
         let runner = tessera_run::open(Plan::default(), &host_settings)?;
-        let mtp = cfg.mtp && cluster.has_mtp();
         let spec_buf = (0..max_batch).map(|_| VecDeque::new()).collect();
         Ok(Self {
-            cluster,
+            cluster: slot,
             runner,
+            n_layers,
+            eos_id,
             max_batch,
             max_seq,
             mtp,
@@ -145,19 +195,18 @@ impl AxEngine {
         let mtp = if self.mtp { ", mtp" } else { "" };
         format!(
             "ax8860 (4x AX8860P C2C, {}L, B<={}{mtp})",
-            self.cluster.n_layers(),
-            self.max_batch
+            self.n_layers, self.max_batch
         )
     }
 
     /// Model end-of-sequence token id.
     pub fn eos_token_id(&self) -> u32 {
-        self.cluster.eos_token_id()
+        self.eos_id
     }
 
     /// Estimated CMM bytes held across the four chips.
     pub fn bytes(&self) -> u64 {
-        (self.cluster.n_layers() as u64).saturating_mul(8_000_000_000)
+        (self.n_layers as u64).saturating_mul(8_000_000_000)
     }
 
     /// Total cluster CMM capacity across the four chips.
@@ -170,6 +219,10 @@ impl AxEngine {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
+        let mut guard = self.cluster.lock().unwrap_or_else(|e| e.into_inner());
+        let cluster = guard
+            .as_mut()
+            .ok_or_else(|| ax_err("AX8860P cluster already closed".into()))?;
         let mut groups = group_rows(rows);
         for (slot, q) in &groups {
             if *slot >= self.max_batch {
@@ -179,7 +232,7 @@ impl AxEngine {
                 && pos == 0
             {
                 self.spec_buf[*slot].clear();
-                self.cluster.reset_slot(*slot).map_err(ax_err)?;
+                cluster.reset_slot(*slot).map_err(ax_err)?;
             }
         }
         let mut preds: Vec<(usize, u32)> = Vec::with_capacity(groups.len());
@@ -206,10 +259,7 @@ impl AxEngine {
                 && self.spec_buf[active[0].0].is_empty()
             {
                 let (slot, tok, pos) = active[0];
-                let (emitted, _, _) = self
-                    .cluster
-                    .step_spec_decode(slot, tok, pos)
-                    .map_err(ax_err)?;
+                let (emitted, _, _) = cluster.step_spec_decode(slot, tok, pos).map_err(ax_err)?;
                 if !emitted.is_empty() {
                     for i in 1..emitted.len() {
                         self.spec_buf[slot].push_back((emitted[i - 1], pos + i, emitted[i]));
@@ -232,7 +282,7 @@ impl AxEngine {
                 to_run.push((slot, tok, pos));
             }
             if !to_run.is_empty() {
-                let ids = self.cluster.step_batch(&to_run).map_err(ax_err)?;
+                let ids = cluster.step_batch(&to_run).map_err(ax_err)?;
                 for ((slot, _, _), id) in to_run.into_iter().zip(ids) {
                     set_pred(&mut preds, slot, id);
                 }
@@ -481,7 +531,11 @@ impl Host for AxEngine {
         if let Some(q) = self.spec_buf.get_mut(s) {
             q.clear();
         }
-        let _ = self.cluster.reset_slot(s);
+        if let Ok(mut guard) = self.cluster.lock()
+            && let Some(cluster) = guard.as_mut()
+        {
+            let _ = cluster.reset_slot(s);
+        }
     }
     fn bounded_frame_rows<'r>(&self, rows: &'r [Row]) -> Cow<'r, [Row]> {
         Cow::Borrowed(rows)

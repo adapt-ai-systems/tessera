@@ -733,6 +733,10 @@ fn form_name(value: &str, ok: impl Fn(Form) -> bool) -> Option<String> {
 /// Loads the model into `slot`.
 fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), String> {
     let mut settings = tessera_frontend_settings::read();
+    #[cfg(feature = "ax8860")]
+    if !options.slots_explicit && settings.gpu() == Some(tessera_engine::Backend::Ax8860) {
+        options.slots = 8;
+    }
     if settings.asks.is_some() {
         settings.asks = Some(tessera_engine::Asks::default());
     }

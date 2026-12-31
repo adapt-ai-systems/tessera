@@ -4,6 +4,63 @@ use crate::nvfp4_st::StDir;
 
 /// Slice width along `moe_inter_dim` (`2304 = 18 * 128`).
 pub(crate) const TP4_EXP_SLICE: usize = 128;
+
+/// Returns `(exp_lo, exp_hi)` TP=4 slice counts for a batch tier.
+pub fn tier_exp_slices(batch: usize) -> (usize, usize) {
+    match batch {
+        1 => (32, 36),
+        2 => (48, 64),
+        4 => (64, 116),
+        8 => (128, 192),
+        16 => (128, 192),
+        _ => (64, 128),
+    }
+}
+
+/// Returns OCM program budget in KiB for a batch tier.
+pub(crate) fn tier_prog_kb(batch: usize) -> usize {
+    if batch >= 16 { 1792 } else { 1920 }
+}
+
+/// Returns `exp_joined` parameter for `split_experts_nvfp4`.
+pub(crate) fn tier_exp_joined(batch: usize) -> usize {
+    if batch >= 16 { 4 } else { 10 }
+}
+
+#[cfg(feature = "ax8860")]
+pub(crate) fn tier_def_strings(b: usize, elo: usize, ehi: usize) -> [String; 5] {
+    [
+        format!("batch={b}"),
+        format!("exp_lo={elo}"),
+        format!("exp_hi={ehi}"),
+        format!("prog_kb={}", tier_prog_kb(b)),
+        format!("exp_joined={}", tier_exp_joined(b)),
+    ]
+}
+
+#[cfg(feature = "ax8860")]
+pub(crate) fn batch_tiers(max_batch: usize, mtp: bool) -> Vec<usize> {
+    use super::doorbell::{
+        DS41_B1_BATCH, DS41_B2_BATCH, DS41_B4_BATCH, DS41_B8_BATCH, DS41_B16_BATCH,
+    };
+    let mut b = vec![DS41_B1_BATCH];
+    if max_batch >= 2 {
+        b.push(DS41_B2_BATCH);
+    }
+    if max_batch >= 3 {
+        b.push(DS41_B4_BATCH);
+    }
+    if mtp {
+        b.push(6);
+    }
+    if max_batch >= 7 || (!mtp && max_batch >= 5) {
+        b.push(DS41_B8_BATCH);
+    }
+    if max_batch >= 9 {
+        b.push(DS41_B16_BATCH);
+    }
+    b
+}
 /// Byte offsets inside one contiguous `split_experts_nvfp4` slice (`hidden = 5120`).
 pub(crate) const OFF_SLICE_GU_W: usize = 0;
 pub(crate) const OFF_SLICE_GU_S: usize = 256 * (5120 / 2); // 655_360
@@ -315,7 +372,7 @@ pub(crate) struct SplitSliceJob {
     pub slice_idx: usize,
     pub s_gate: f32,
     pub s_up: f32,
-    pub factors: [f32; 8],
+    pub factors: [f32; 16],
 }
 
 /// Deterministic 4-chip routing plan for `split_experts_nvfp4`.
@@ -337,12 +394,12 @@ pub(crate) fn build_split_expert_plan(
     use super::doorbell::DS41_KV_DIM;
     use super::fast_cpu::route_gate_bf16;
     let n = reqs.len();
-    let mut row_picks = [([0usize; 16], [0.0f32; 16], 0usize); 8];
+    let mut row_picks = [([0usize; 16], [0.0f32; 16], 0usize); 16];
     if n > 1
         && let Some(p) = pool
     {
         let rp_ptr = row_picks.as_mut_ptr() as usize;
-        p.parallel_n(n.min(8), |tid, nt| {
+        p.parallel_n(n.min(12), |tid, nt| {
             for b in (tid..n).step_by(nt) {
                 let row_l = &logits_raw[b * DS41_KV_DIM..b * DS41_KV_DIM + cfg.n_routed_experts];
                 let res = route_gate_bf16(
@@ -375,7 +432,7 @@ pub(crate) fn build_split_expert_plan(
             );
         }
     }
-    let mut active = [(0usize, [0.0f32; 8]); 64];
+    let mut active = [(0usize, [0.0f32; 16]); 128];
     let mut n_act = 0usize;
     for b in 0..n {
         let (top_ids, top_wts, k_act) = row_picks[b];
@@ -384,7 +441,7 @@ pub(crate) fn build_split_expert_plan(
             if let Some((_, wts)) = active[..n_act].iter_mut().find(|(e, _)| *e == eid) {
                 wts[b] += top_wts[k];
             } else {
-                let mut wts = [0.0f32; 8];
+                let mut wts = [0.0f32; 16];
                 wts[b] = top_wts[k];
                 active[n_act] = (eid, wts);
                 n_act += 1;
@@ -392,7 +449,7 @@ pub(crate) fn build_split_expert_plan(
         }
     }
     // Append shared expert with unit weight on active rows.
-    let mut sh_wts = [0.0f32; 8];
+    let mut sh_wts = [0.0f32; 16];
     sh_wts[..n].fill(1.0);
     active[n_act] = (cfg.n_routed_experts, sh_wts);
     n_act += 1;
@@ -416,7 +473,7 @@ pub(crate) fn build_split_expert_plan(
     for &(e, wts) in act_sl.iter() {
         let (off, cnt) = slice_ranges[e];
         let (sg, su, sd) = (s_gate[e], s_up[e], s_down[e]);
-        let mut fac = [0.0f32; 8];
+        let mut fac = [0.0f32; 16];
         for b in 0..n {
             fac[b] = wts[b] * sd;
         }

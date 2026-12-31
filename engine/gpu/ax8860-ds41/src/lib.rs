@@ -18,8 +18,10 @@ mod doorbell {
     pub(crate) const DS41_VOCAB_CHUNK: usize = 8192;
     pub(crate) const DS41_VOCAB_CHUNKS: usize = 4;
     pub(crate) const DS41_B1_BATCH: usize = 1;
+    pub(crate) const DS41_B2_BATCH: usize = 2;
     pub(crate) const DS41_B4_BATCH: usize = 4;
     pub(crate) const DS41_B8_BATCH: usize = 8;
+    pub(crate) const DS41_B16_BATCH: usize = 16;
 }
 
 #[cfg_attr(not(feature = "ax8860"), allow(dead_code))]

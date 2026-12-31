@@ -9,6 +9,31 @@ use tessera_engine::turns::Turn;
 use tessera_engine::{AxBatch, AxConfig, AxEngine, AxParked, Fair, Settings, resolve_ax_worker};
 use tessera_tasks::{Generate, Steer};
 
+/// Built-in DeepSeek-V4.1 Jinja template when checkpoint omits one.
+const DS41_CHAT_TEMPLATE: &str = include_str!("ds41.jinja");
+
+/// Injects the built-in DS4.1 template when none is present.
+fn fallback_chat_cfg(
+    meta: &tessera_bundle::ChatConfig,
+    tok: &tessera_tokenize::hf::Hf,
+) -> Option<tessera_bundle::ChatConfig> {
+    if tok.id("<｜User｜>").is_none() || tok.id("<｜Assistant｜>").is_none() {
+        return None;
+    }
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&meta.text).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.insert(
+            "chat_template".into(),
+            serde_json::Value::String(DS41_CHAT_TEMPLATE.into()),
+        );
+    }
+    Some(tessera_bundle::ChatConfig {
+        dir: meta.dir.clone(),
+        text: cfg.to_string(),
+    })
+}
+
 /// Loads DeepSeek-V4.1-Flash on 4-chip AX8860P and serves requests.
 pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
@@ -16,17 +41,23 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let meta = phase(&o.progress, "read metadata", |_| {
         tessera_bundle::load_meta(&o.model, &o.config).map_err(|e| e.to_string())
     })?;
-    let chat = tessera_tasks::open_chat(
+    let mut chat = tessera_tasks::open_chat(
         Some(&meta.chat),
         o.default_effort.as_deref(),
         o.default_thinking_budget,
         &meta.tokenizer,
     )?;
-    let max_batch = if o.slots_explicit {
-        o.slots.clamp(1, 8)
-    } else {
-        8
-    };
+    if chat.template.is_none()
+        && let Some(fallback) = fallback_chat_cfg(&meta.chat, &meta.tokenizer)
+    {
+        chat = tessera_tasks::open_chat(
+            Some(&fallback),
+            o.default_effort.as_deref(),
+            o.default_thinking_budget,
+            &meta.tokenizer,
+        )?;
+    }
+    let max_batch = o.slots.clamp(1, 16);
     let ax_cfg = AxConfig {
         model_dir: o.model.clone(),
         worker_bin: resolve_ax_worker(load.given("--ax8860-worker")),
@@ -35,6 +66,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         max_layers: o.config.layer_limit(),
         c2c_channels: load.count("--ax8860-c2c-channels", 2).clamp(1, 2) as u8,
         mtp: load.on("--ax8860-mtp"),
+        mtp_steps: load.count("--ax8860-mtp-steps", 3).clamp(1, 5),
         profile: settings.profile.is_some(),
     };
     let seat = load.seat();

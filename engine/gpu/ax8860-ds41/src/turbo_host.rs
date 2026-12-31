@@ -1,9 +1,9 @@
 //! Host-side 4-chip MaixBlade HDMA slab loader + UserWorker cluster driver.
 
 use super::doorbell::{
-    DS41_B1_BATCH, DS41_B4_BATCH, DS41_B8_BATCH, DS41_ENGRAM_CHUNK, DS41_ENGRAM_CHUNKS,
-    DS41_ENGRAM_IN, DS41_HIDDEN, DS41_IDX_OUT, DS41_INNER_RAW, DS41_KV_DIM, DS41_O_GRP_IN,
-    DS41_O_TP4_IN, DS41_Q_RANK_PAD, DS41_Q_RANK_RAW, DS41_Q_TP4, DS41_VOCAB_CHUNK,
+    DS41_B1_BATCH, DS41_B2_BATCH, DS41_B4_BATCH, DS41_B8_BATCH, DS41_B16_BATCH, DS41_ENGRAM_CHUNK,
+    DS41_ENGRAM_CHUNKS, DS41_ENGRAM_IN, DS41_HIDDEN, DS41_IDX_OUT, DS41_INNER_RAW, DS41_KV_DIM,
+    DS41_O_GRP_IN, DS41_O_TP4_IN, DS41_Q_RANK_PAD, DS41_Q_RANK_RAW, DS41_Q_TP4, DS41_VOCAB_CHUNK,
     DS41_VOCAB_CHUNKS, DS41_VOCAB_TP4_RAW,
 };
 use super::mtp::{
@@ -45,6 +45,7 @@ pub struct TurboHostCfg {
     pub debug_layer0: bool,
     pub profile: bool,
     pub mtp: bool,
+    pub mtp_steps: usize,
     pub worker_threads: usize,
     pub cache_dir: String,
 }
@@ -194,6 +195,7 @@ pub struct Ds41TurboCluster {
     embed: Vec<u16>,
     hashers: Vec<Option<NgramHasher>>,
     dspark_heads: Option<DsparkHeads>,
+    mtp_steps: usize,
     ranks: Vec<RankHandle>,
     _rt: Arc<AxclRuntime>,
 }
@@ -224,7 +226,12 @@ impl Ds41TurboCluster {
         }
         let has_mtp = st.has("mtp.0.main_proj.weight") && st.has("mtp.2.markov_head.embed.weight");
         let use_mtp = hcfg.mtp && has_mtp && cfg.n_layers >= 40;
-        let max_batch = hcfg.max_batch.clamp(1, DS41_B8_BATCH);
+        let max_batch = hcfg.max_batch.clamp(1, DS41_B16_BATCH);
+        let mtp_steps = if hcfg.mtp_steps == 0 {
+            cfg.dspark_block_size
+        } else {
+            hcfg.mtp_steps.clamp(1, cfg.dspark_block_size)
+        };
 
         let rt = Arc::new(AxclRuntime::open(hcfg.lib_path.as_deref())?);
         let dev_ids = match &hcfg.devices {
@@ -360,6 +367,7 @@ impl Ds41TurboCluster {
             embed,
             hashers,
             dspark_heads,
+            mtp_steps,
             ranks,
         })
     }
@@ -544,7 +552,7 @@ impl Ds41TurboCluster {
         pos: usize,
     ) -> Result<(Vec<u32>, usize, u32), String> {
         let dim = self.cfg.dim;
-        let k_blk = self.cfg.dspark_block_size;
+        let k_blk = self.mtp_steps.clamp(1, self.cfg.dspark_block_size);
         let mrank = self.cfg.dspark_markov_rank;
         let noise_tok = self.cfg.dspark_noise_token_id;
         let seed_emb = &self.embed[(seed_tok as usize) * dim..(seed_tok as usize + 1) * dim];
@@ -968,9 +976,13 @@ fn load_and_spawn_rank(
 pub(crate) fn batch_tier(n: usize, max_batch: usize) -> usize {
     if n <= 1 || max_batch <= 1 {
         DS41_B1_BATCH
+    } else if n <= DS41_B2_BATCH || max_batch <= DS41_B2_BATCH {
+        DS41_B2_BATCH
     } else if n <= DS41_B4_BATCH || max_batch <= DS41_B4_BATCH {
         DS41_B4_BATCH
-    } else {
+    } else if n <= DS41_B8_BATCH || max_batch <= DS41_B8_BATCH {
         DS41_B8_BATCH
+    } else {
+        DS41_B16_BATCH
     }
 }

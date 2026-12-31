@@ -2,8 +2,8 @@
 
 #[cfg(feature = "ax8860")]
 use super::doorbell::{
-    DS41_B8_BATCH, DS41_HIDDEN, DS41_INNER_RAW, DS41_KV_DIM, DS41_Q_RANK_RAW, DS41_Q_TP4,
-    DS41_VOCAB_CHUNK, DS41_VOCAB_CHUNKS, DS41_VOCAB_TP4_RAW,
+    DS41_B4_BATCH, DS41_B16_BATCH, DS41_HIDDEN, DS41_INNER_RAW, DS41_KV_DIM, DS41_Q_RANK_RAW,
+    DS41_Q_TP4, DS41_VOCAB_CHUNK, DS41_VOCAB_CHUNKS, DS41_VOCAB_TP4_RAW,
 };
 #[cfg(feature = "ax8860")]
 use super::fast_cpu::{
@@ -287,7 +287,11 @@ impl TurboState {
             if n == 0 || n > MTP_B_EXEC {
                 return Err(format!("invalid verify batch {n}"));
             }
-            MTP_B_EXEC
+            if n <= DS41_B4_BATCH && self.max_batch >= 2 {
+                DS41_B4_BATCH
+            } else {
+                MTP_B_EXEC
+            }
         } else {
             if n == 0 || n > self.max_batch {
                 return Err(format!("invalid batch size {n} (max {})", self.max_batch));
@@ -820,7 +824,7 @@ fn run_worker_inner(
         ));
     }
 
-    let max_batch = (cmsg.max_batch as usize).clamp(1, DS41_B8_BATCH);
+    let max_batch = (cmsg.max_batch as usize).clamp(1, DS41_B16_BATCH);
     let max_seq = cmsg.max_seq as usize;
     let max_seq_pad = max_seq.max(ATTN_WIN_PAD);
     let alloc_b = if cmsg.mtp {

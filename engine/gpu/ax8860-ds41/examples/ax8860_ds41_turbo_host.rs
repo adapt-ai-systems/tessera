@@ -25,6 +25,7 @@ fn run() -> Result<(), String> {
         debug_layer0: false,
         profile: false,
         mtp: false,
+        mtp_steps: 3,
         worker_threads: 12,
         cache_dir: String::from("/tmp/tessera-ds41-cache"),
     };

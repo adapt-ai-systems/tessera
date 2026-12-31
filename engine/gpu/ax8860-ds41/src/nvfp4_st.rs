@@ -462,49 +462,31 @@ impl StDir {
             }
         }
         let mut out = vec![0u16; ids.len() * hd];
-        let n_thr = ids.len().clamp(1, 8);
-        let chunk_rows = ids.len().div_ceil(n_thr);
-        std::thread::scope(|sc| -> Result<(), String> {
-            let mut handles = Vec::with_capacity(n_thr);
-            for (c_ids, c_out) in ids.chunks(chunk_rows).zip(out.chunks_mut(chunk_rows * hd)) {
-                let (wf, sf) = (&wf, &sf);
-                handles.push(sc.spawn(move || -> Result<(), String> {
-                    let (mut w_row, mut s_row) = (vec![0u8; w_cols], vec![0u8; s_cols]);
-                    for (idx, &row) in c_ids.iter().enumerate() {
-                        let r = row as usize;
-                        pread_all(wf, wm.offset + (r * w_cols) as u64, &mut w_row)?;
-                        pread_all(sf, sm.offset + (r * s_cols) as u64, &mut s_row)?;
-                        let dst = &mut c_out[idx * hd..(idx + 1) * hd];
-                        if is_mxfp4 {
-                            let bpg = gs / 2;
-                            for (g, &sb) in s_row.iter().enumerate() {
-                                let sv = ue8m0_f32(sb);
-                                for j in 0..bpg {
-                                    let byte = w_row[g * bpg + j];
-                                    dst[g * gs + 2 * j] =
-                                        f32_to_bf16(FP4_LUT[(byte & 0x0f) as usize] * sv);
-                                    dst[g * gs + 2 * j + 1] =
-                                        f32_to_bf16(FP4_LUT[(byte >> 4) as usize] * sv);
-                                }
-                            }
-                        } else {
-                            for (g, &sb) in s_row.iter().enumerate() {
-                                let sv = ue8m0_f32(sb);
-                                for j in 0..gs {
-                                    dst[g * gs + j] =
-                                        f32_to_bf16(fp8_to_f32(w_row[g * gs + j]) * sv);
-                                }
-                            }
-                        }
+        let (mut w_row, mut s_row) = (vec![0u8; w_cols], vec![0u8; s_cols]);
+        for (idx, &row) in ids.iter().enumerate() {
+            let r = row as usize;
+            pread_all(&wf, wm.offset + (r * w_cols) as u64, &mut w_row)?;
+            pread_all(&sf, sm.offset + (r * s_cols) as u64, &mut s_row)?;
+            let dst = &mut out[idx * hd..(idx + 1) * hd];
+            if is_mxfp4 {
+                let bpg = gs / 2;
+                for (g, &sb) in s_row.iter().enumerate() {
+                    let sv = ue8m0_f32(sb);
+                    for j in 0..bpg {
+                        let byte = w_row[g * bpg + j];
+                        dst[g * gs + 2 * j] = f32_to_bf16(FP4_LUT[(byte & 0x0f) as usize] * sv);
+                        dst[g * gs + 2 * j + 1] = f32_to_bf16(FP4_LUT[(byte >> 4) as usize] * sv);
                     }
-                    Ok(())
-                }));
+                }
+            } else {
+                for (g, &sb) in s_row.iter().enumerate() {
+                    let sv = ue8m0_f32(sb);
+                    for j in 0..gs {
+                        dst[g * gs + j] = f32_to_bf16(fp8_to_f32(w_row[g * gs + j]) * sv);
+                    }
+                }
             }
-            for h in handles {
-                h.join().map_err(|_| "engram thread panicked")??;
-            }
-            Ok(())
-        })?;
+        }
         Ok(out)
     }
 }

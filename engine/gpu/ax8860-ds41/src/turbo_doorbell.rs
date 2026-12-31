@@ -23,12 +23,11 @@ use tessera_ax8860::qwen4::doorbell::{Context, Kernel, RemoteMap, SignalBlock};
 #[cfg(feature = "ax8860")]
 use tessera_ax8860::qwen4::math::dsb_sy;
 
-#[cfg(feature = "ax8860")]
-use super::doorbell::{DS41_B1_BATCH, DS41_B4_BATCH, DS41_B8_BATCH};
+pub use super::mtp::tier_exp_slices;
 #[cfg(feature = "ax8860")]
 use super::mtp::{
     OFF_SLICE_DN_S, OFF_SLICE_DN_W, OFF_SLICE_GU_S, OFF_SLICE_GU_W, SPLIT_SLICE_BYTES,
-    SplitSliceJob,
+    SplitSliceJob, batch_tiers, tier_def_strings,
 };
 #[cfg(feature = "ax8860")]
 use super::turbo_proto::{PhyProj, host_barrier};
@@ -38,15 +37,6 @@ use crate::axcl_rt::DeviceWorkerChannel;
 /// Optional chained next-layer addresses for Doorbell B.
 #[cfg(feature = "ax8860")]
 pub(crate) type NextLayerChain<'a> = (&'a [u64; 12], &'a [u64; 17], Option<&'a [u64; 4]>);
-
-/// Returns `(exp_lo, exp_hi)` TP=4 slice counts for a batch tier.
-pub fn tier_exp_slices(batch: usize) -> (usize, usize) {
-    match batch {
-        1 => (32, 36),
-        4 => (64, 128),
-        _ => (64, 128),
-    }
-}
 
 /// Command descriptor for `ds41_turbo` / `ds41_turbo_c2c` resident blocks.
 #[derive(Clone, Debug)]
@@ -168,18 +158,18 @@ impl TurboDoorbell {
         let mut slots = Vec::with_capacity(batches.len());
         for &b in &batches {
             let (elo, ehi) = tier_exp_slices(b);
-            let pb = format!("batch={b}");
-            let s_lo = format!("exp_lo={elo}");
-            let s_hi = format!("exp_hi={ehi}");
+            let s = tier_def_strings(b, elo, ehi);
             let defs = [
                 "n_cores=4",
-                pb.as_str(),
-                s_lo.as_str(),
-                s_hi.as_str(),
+                &s[0],
+                &s[1],
+                &s[2],
+                &s[3],
+                &s[4],
                 "compressed=0",
             ];
             let cmds = TurboCmdSet::from_source(tessera_ax8860_kernels::DS41_TURBO, &defs)?;
-            let tag = format!("ds41_turbo_b{b}_sp_{elo}_{ehi}_v05");
+            let tag = format!("ds41_turbo_b{b}_sp_{elo}_{ehi}_v06");
             let kernel = load_plain_kernel(ctx, cache_dir.as_ref(), &tag, &defs)?;
             slots.push(alloc_slot(ctx, b, elo, ehi, kernel, cmds)?);
         }
@@ -212,19 +202,18 @@ impl TurboDoorbell {
         let mut compiled = Vec::with_capacity(batches.len());
         for &b in &batches {
             let (elo, ehi) = tier_exp_slices(b);
-            let pb = format!("batch={b}");
-            let s_lo = format!("exp_lo={elo}");
-            let s_hi = format!("exp_hi={ehi}");
-            let rk = format!("rank={rank}");
-            let ch_s = format!("channels={ch}");
+            let s = tier_def_strings(b, elo, ehi);
+            let (rk, ch_s) = (format!("rank={rank}"), format!("channels={ch}"));
             let defs = [
                 "n_cores=4",
-                pb.as_str(),
-                s_lo.as_str(),
-                s_hi.as_str(),
+                &s[0],
+                &s[1],
+                &s[2],
+                &s[3],
+                &s[4],
                 "rounds=2",
-                rk.as_str(),
-                ch_s.as_str(),
+                &rk,
+                &ch_s,
                 "compressed=0",
             ];
             let cmds = TurboCmdSet::from_source(tessera_ax8860_kernels::DS41_TURBO_C2C, &defs)?;
@@ -744,7 +733,7 @@ impl TurboDoorbell {
                         jobs[i].factors,
                     )
                 } else {
-                    (0, 0.0, 0.0, [0.0; 8])
+                    (0, 0.0, 0.0, [0.0; 16])
                 };
                 let s_phy = exp_base_phy + (s_idx as u64) * (SPLIT_SLICE_BYTES as u64);
                 put(3 + 4 * i, s_phy + OFF_SLICE_GU_W as u64);
@@ -921,21 +910,6 @@ impl Drop for TurboDoorbell {
     fn drop(&mut self) {
         let _ = self.stop_clean();
     }
-}
-
-#[cfg(feature = "ax8860")]
-fn batch_tiers(max_batch: usize, mtp: bool) -> Vec<usize> {
-    let mut b = vec![DS41_B1_BATCH];
-    if max_batch >= 2 {
-        b.push(DS41_B4_BATCH);
-    }
-    if mtp {
-        b.push(6);
-    }
-    if max_batch >= 7 || (!mtp && max_batch >= 5) {
-        b.push(DS41_B8_BATCH);
-    }
-    b
 }
 
 #[cfg(feature = "ax8860")]

@@ -135,12 +135,16 @@ pub use tessera_mem::{
 };
 pub use tessera_registry as registries;
 // The front end's name for `mtp`.
+#[cfg(feature = "ax8860")]
+pub use ax8860::close_gpu;
 pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;
+#[cfg(not(feature = "ax8860"))]
+pub use tessera_run::close_gpu;
 pub use tessera_run::{
-    CompactOptions, Grid, HostStats, Profile, Ranks, SampleRow, SavedKv, built, close_gpu,
-    compact_memory, configure, configure_heap, device_budget, gpu, missing, pinning, pressure,
-    select, sizer, trim_heap, unbuilt,
+    CompactOptions, Grid, HostStats, Profile, Ranks, SampleRow, SavedKv, built, compact_memory,
+    configure, configure_heap, device_budget, gpu, missing, pinning, pressure, select, sizer,
+    trim_heap, unbuilt,
 };
 
 /// Offline CUDA kernel checks.

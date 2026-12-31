@@ -28,27 +28,27 @@ pub(crate) const ATTN_HEADS_TP4: usize = 16;
 #[cfg(feature = "ax8860")]
 pub(crate) const OFF_HC_POST: usize = 0;
 #[cfg(feature = "ax8860")]
-pub(crate) const OFF_HC_COMB: usize = 128;
+pub(crate) const OFF_HC_COMB: usize = 256;
 #[cfg(feature = "ax8860")]
-pub(crate) const OFF_HC_PRE: usize = 640;
+pub(crate) const OFF_HC_PRE: usize = 1280;
 #[cfg(feature = "ax8860")]
 pub(crate) const OFF_HC_RAW: usize = 0;
 #[cfg(feature = "ax8860")]
-pub(crate) const OFF_HC_SQ: usize = 4096;
+pub(crate) const OFF_HC_SQ: usize = 8192;
 #[cfg(feature = "ax8860")]
-pub(crate) const OFF_HC_XSQ: usize = 4224;
+pub(crate) const OFF_HC_XSQ: usize = 8704;
 #[cfg(feature = "ax8860")]
 pub(crate) const OFF_PLAIN_COS: usize = 0;
 #[cfg(feature = "ax8860")]
-pub(crate) const OFF_PLAIN_SINF: usize = 2048;
+pub(crate) const OFF_PLAIN_SINF: usize = 4096;
 #[cfg(feature = "ax8860")]
-pub(crate) const OFF_PLAIN_SINI: usize = 4096;
+pub(crate) const OFF_PLAIN_SINI: usize = 8192;
 #[cfg(feature = "ax8860")]
-pub(crate) const OFF_YARN_COS: usize = 6144;
+pub(crate) const OFF_YARN_COS: usize = 12288;
 #[cfg(feature = "ax8860")]
-pub(crate) const OFF_YARN_SINF: usize = 8192;
+pub(crate) const OFF_YARN_SINF: usize = 16384;
 #[cfg(feature = "ax8860")]
-pub(crate) const OFF_YARN_SINI: usize = 10240;
+pub(crate) const OFF_YARN_SINI: usize = 20480;
 
 #[cfg(feature = "ax8860")]
 pub(crate) struct KvCmmSlot {
@@ -119,10 +119,10 @@ impl DynCmm {
         };
         Ok(Self {
             hyper: CmmBuf::alloc_cached(ctx, alloc_b * 4 * DS41_HIDDEN * 4)?,
-            hc_ctrl: CmmBuf::alloc_cached(ctx, 1024)?,
+            hc_ctrl: CmmBuf::alloc_cached(ctx, 2048)?,
             hc_mixes: CmmBuf::alloc_cached(ctx, (alloc_b * 24 * 4).max(1024))?,
-            hc_scratch: CmmBuf::alloc_cached(ctx, 8192)?,
-            rope_ctrl: CmmBuf::alloc_cached(ctx, 16384)?,
+            hc_scratch: CmmBuf::alloc_cached(ctx, 16384)?,
+            rope_ctrl: CmmBuf::alloc_cached(ctx, 24576)?,
             hid: CmmBuf::alloc_cached(ctx, alloc_b * DS41_HIDDEN * 2)?,
             qrank: alloc_zero_cached(ctx, alloc_b * DS41_Q_RANK_PAD * 2)?,
             qmid: CmmBuf::alloc_cached(ctx, alloc_b * DS41_Q_RANK_RAW * 2)?,

@@ -695,3 +695,33 @@ fn sim_hyper_step() {
         }
     }
 }
+
+#[test]
+fn compile_c2c_tiers() {
+    let parsed = parse_resident(tessera_ax8860_kernels::DS41_TURBO_C2C).unwrap();
+    for b in [1usize, 2, 4, 8, 16] {
+        let (elo, ehi) = crate::turbo_doorbell::tier_exp_slices(b);
+        let pkb = crate::mtp::tier_prog_kb(b);
+        let ej = crate::mtp::tier_exp_joined(b);
+        let pb = format!("batch={b}");
+        let slo = format!("exp_lo={elo}");
+        let shi = format!("exp_hi={ehi}");
+        let spkb = format!("prog_kb={pkb}");
+        let sej = format!("exp_joined={ej}");
+        let defs = [
+            "n_cores=4",
+            pb.as_str(),
+            slo.as_str(),
+            shi.as_str(),
+            spkb.as_str(),
+            sej.as_str(),
+            "rounds=2",
+            "rank=0",
+            "channels=2",
+            "compressed=0",
+        ];
+        let _ = parsed
+            .module(&defs)
+            .unwrap_or_else(|e| panic!("B={b}: {e}"));
+    }
+}

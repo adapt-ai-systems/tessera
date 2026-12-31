@@ -782,10 +782,8 @@ pub(crate) fn open_towers(
 pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     #[cfg(feature = "ax8860")]
-    if settings.gpu() == Some(tessera_engine::Backend::Ax8860)
-        && (load.given("--ax8860-arch").is_some() || tessera_engine::ax8860::can_serve(&o.model))
-    {
-        return super::ax8860::open(load, settings);
+    if let Some(res) = super::ax8860::try_open(load, &settings) {
+        return res;
     }
     let bounded = super::bounded::config(o)?;
     let recall = crate::recall::open(load, &settings)?;

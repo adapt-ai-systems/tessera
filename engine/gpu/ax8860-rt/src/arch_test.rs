@@ -28,9 +28,6 @@ fn detect_ax8860_arches() {
         AxArch::parse_config_json(r#"{"model_type":"llama","architectures":["LlamaForCausalLM"]}"#)
             .is_err()
     );
-    assert_eq!(AxArch::from_name("ds41"), Some(AxArch::DeepSeekV41));
-    assert_eq!(AxArch::from_name("glm53"), Some(AxArch::Glm53));
-    assert_eq!(AxArch::from_name("qwen4"), Some(AxArch::Qwen4));
     let tmp = std::path::Path::new("/tmp").join(format!("ax_arch_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();

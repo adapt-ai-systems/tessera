@@ -7,42 +7,35 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 use tessera_bundle::ChatConfig;
-use tessera_engine::ax8860::{AxArch, AxBatch, AxConfig, AxEngine, AxParked, resolve_arch};
+use tessera_engine::ax8860::{AxBatch, AxConfig, AxEngine, AxParked, default_max_batch};
 use tessera_engine::note;
 use tessera_engine::turns::Turn;
 use tessera_engine::{Fair, Settings};
 use tessera_tasks::{Generate, Steer};
 use tessera_tokenize::hf::Hf;
 
-/// Opens the detected AX8860P model architecture and serves HTTP jobs.
+/// Dispatches to AX8860P if selected and supported by `load`.
+pub(super) fn try_open(load: &Load, settings: &Settings) -> Option<Result<(), String>> {
+    if settings.gpu() == Some(tessera_engine::Backend::Ax8860)
+        && tessera_engine::ax8860::can_serve(&load.options.model)
+    {
+        return Some(open(load, settings.clone()));
+    }
+    None
+}
+
+/// Opens the auto-detected AX8860P model and serves HTTP jobs.
 pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     let recall = crate::recall::open(load, &settings)?;
-    let explicit_arch = match load.given("--ax8860-arch") {
-        Some(name) => {
-            Some(AxArch::from_name(name).ok_or_else(|| format!("unknown --ax8860-arch `{name}`"))?)
-        }
-        None => None,
-    };
-    let probe_cfg = AxConfig {
-        model_dir: o.model.clone(),
-        arch: explicit_arch,
-        worker_bin: load.given("--ax8860-worker").map(str::to_string),
-        max_batch: o.slots.max(1),
-        max_seq: o.max_model_len.max(64),
-        max_layers: load
-            .given("--ax8860-max-layers")
-            .and_then(|s| s.parse().ok()),
-        c2c_channels: load.count("--ax8860-c2c-channels", 2).clamp(1, 2) as u8,
-        mtp: load.on("--ax8860-mtp"),
-        profile: settings.profile.is_some(),
-    };
-    let (arch, spec, _) = resolve_arch(&probe_cfg)?;
-    let max_batch = o.slots.clamp(1, spec.default_max_batch.max(1));
+    let cap = default_max_batch(&o.model)?;
     let ax_cfg = AxConfig {
-        arch: Some(arch),
-        max_batch,
-        ..probe_cfg
+        model_dir: o.model.clone(),
+        max_batch: o.slots.clamp(1, cap.max(1)),
+        max_seq: o.max_model_len.max(64),
+        max_layers: o.layers,
+        mtp: load.given("--mtp").is_some(),
+        profile: settings.profile.is_some(),
     };
     let (tokenizer, chat, cfg_text) = phase(&o.progress, "read metadata", |_| read_meta(&o.model))?;
     let chat = tessera_tasks::open_chat(

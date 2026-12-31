@@ -59,16 +59,6 @@ impl AxArch {
         }
     }
 
-    /// Parses an explicit CLI architecture name.
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "qwen4" | "qwen3_5" | "qwen3_5_moe" => Some(Self::Qwen4),
-            "ds41" | "deepseek_v41" | "deepseek_v4" | "deepseek-v4.1" => Some(Self::DeepSeekV41),
-            "glm53" | "glm5" | "glm_moe_dsa" | "glm-5.3" => Some(Self::Glm53),
-            _ => None,
-        }
-    }
-
     /// Detects the AX8860P architecture from a checkpoint path.
     pub fn detect(model_path: &Path) -> Result<Self, String> {
         if model_path.is_file() {

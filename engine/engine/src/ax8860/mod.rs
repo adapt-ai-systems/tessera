@@ -3,8 +3,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-pub use tessera_ax8860_rt::arch::AxArch;
-use tessera_ax8860_rt::arch::AxModelSpec;
+use tessera_ax8860_rt::arch::{AxArch, AxModelSpec};
 use tessera_ax8860_rt::axcl::{AxclHostRuntime, axcl_present};
 use tessera_ax8860_rt::bridge::{AxCluster, AxclHostBridge};
 use tessera_engine_batch::{Host, ends};
@@ -31,18 +30,16 @@ pub type AxParked = tessera_engine_batch::Parked<AxEngine>;
 #[derive(Clone, Debug)]
 pub struct AxConfig {
     pub model_dir: PathBuf,
-    pub arch: Option<AxArch>,
-    pub worker_bin: Option<String>,
     pub max_batch: usize,
     pub max_seq: usize,
     pub max_layers: Option<usize>,
-    pub c2c_channels: u8,
     pub mtp: bool,
     pub profile: bool,
 }
 
 /// Pluggable per-architecture AX8860P execution backend.
-pub trait AxModelRunner: Send {
+pub(crate) trait AxModelRunner: Send {
+    #[cfg(test)]
     fn arch(&self) -> AxArch;
     fn device_label(&self) -> String;
     fn eos_token_id(&self) -> u32;
@@ -65,17 +62,41 @@ pub fn can_serve(model_dir: &Path) -> bool {
     AxArch::detect(model_dir).is_ok()
 }
 
-/// Resolves the architecture and worker binary for `cfg`.
-pub fn resolve_arch(cfg: &AxConfig) -> Result<(AxArch, AxModelSpec, String), String> {
-    let arch = match cfg.arch {
-        Some(a) => a,
-        None => AxArch::detect(&cfg.model_dir)?,
-    };
+/// Returns the default max batch size for `model_dir`.
+pub fn default_max_batch(model_dir: &Path) -> Result<usize, String> {
+    Ok(AxArch::detect(model_dir)?.spec().default_max_batch)
+}
+
+/// Reads an optional AX8860 worker binary override from env.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "TESSERA_AX8860_WORKER overrides the device worker binary path"
+)]
+fn env_worker() -> Option<String> {
+    std::env::var("TESSERA_AX8860_WORKER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Reads the NeuLink C2C channel count override from env.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "TESSERA_AX8860_C2C_CHANNELS tunes C2C link channels"
+)]
+fn env_c2c_channels() -> u8 {
+    std::env::var("TESSERA_AX8860_C2C_CHANNELS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .unwrap_or(2)
+        .clamp(1, 2)
+}
+
+/// Auto-detects the architecture and resolves its worker binary.
+pub(crate) fn resolve_arch(cfg: &AxConfig) -> Result<(AxArch, AxModelSpec, String), String> {
+    let arch = AxArch::detect(&cfg.model_dir)?;
     let spec = arch.spec();
-    let worker = match cfg.worker_bin.as_deref() {
-        Some(p) if !p.trim().is_empty() => p.trim().to_string(),
-        _ => spec.default_worker.to_string(),
-    };
+    let worker = env_worker().unwrap_or_else(|| spec.default_worker.to_string());
     Ok((arch, spec, worker))
 }
 
@@ -144,7 +165,7 @@ impl BridgeRunner {
                 args.push("--max-batch".into());
                 args.push(max_batch.to_string());
                 args.push("--c2c-channels".into());
-                args.push(cfg.c2c_channels.clamp(1, 2).to_string());
+                args.push(env_c2c_channels().to_string());
                 if cfg.mtp {
                     args.push("--mtp".into());
                 }
@@ -172,6 +193,7 @@ impl BridgeRunner {
 }
 
 impl AxModelRunner for BridgeRunner {
+    #[cfg(test)]
     fn arch(&self) -> AxArch {
         self.spec.arch
     }
@@ -250,7 +272,7 @@ impl AxEngine {
     }
 
     /// Wraps any pluggable `AxModelRunner` into an `AxEngine`.
-    pub fn from_runner(runner_impl: Box<dyn AxModelRunner>) -> Result<Self, Error> {
+    pub(crate) fn from_runner(runner_impl: Box<dyn AxModelRunner>) -> Result<Self, Error> {
         let host_settings = Settings {
             backend: Pick::Host,
             ..Settings::default()
@@ -265,7 +287,8 @@ impl AxEngine {
         })
     }
 
-    pub fn arch(&self) -> AxArch {
+    #[cfg(test)]
+    pub(crate) fn arch(&self) -> AxArch {
         self.runner_impl.arch()
     }
 

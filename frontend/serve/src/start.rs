@@ -209,6 +209,8 @@ pub struct Options {
     pub ranks: crate::ranks::Ranks,
     /// Config values the recipe sets, by file.
     pub config: Overrides,
+    /// Optional layer limit from `--layers`.
+    pub(crate) layers: Option<usize>,
     /// Where the load reports its steps.
     pub progress: Progress,
     /// A higher number steps first and takes memory first.
@@ -280,6 +282,7 @@ impl Default for Options {
             names: None,
             ranks: Default::default(),
             config: Overrides::default(),
+            layers: None,
             progress: Progress::default(),
             priority: 0,
             quantum: 4.0,
@@ -473,6 +476,7 @@ impl Options {
             // Keeps the first n layers, for quick kernel timing.
             "--layers" => {
                 let n: u64 = value.parse().ok().filter(|n| *n > 0)?;
+                self.layers = Some(n as usize);
                 self.config.set("config.json", LAYERS.name, n.into());
             }
             "--served-model-name" => self.name = Some(value),

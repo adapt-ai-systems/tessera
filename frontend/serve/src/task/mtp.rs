@@ -764,6 +764,10 @@ fn mtp_depth(load: &Load) -> usize {
 }
 
 pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
+    #[cfg(feature = "ax8860")]
+    if let Some(res) = super::ax8860::try_open(load, &settings) {
+        return res;
+    }
     let (o, depth) = (load.options, mtp_depth(load));
     if let Some(b) = built_in(o)? {
         if mtp_auto(load) && !b.auto_ok {

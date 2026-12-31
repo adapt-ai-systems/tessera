@@ -1,11 +1,24 @@
-use crate::Row;
-use crate::ax8860::{DEFAULT_AX_WORKER, group_rows, order_picks, resolve_ax_worker};
+use crate::ax8860::{DEFAULT_AX_WORKER, apply_allowed, group_rows, order_picks, resolve_ax_worker};
+use crate::{Allowed, Row};
 
 #[test]
 fn resolve_worker() {
     assert_eq!(resolve_ax_worker(None), DEFAULT_AX_WORKER);
     assert_eq!(resolve_ax_worker(Some("   ")), DEFAULT_AX_WORKER);
     assert_eq!(resolve_ax_worker(Some(" /opt/bin/w ")), "/opt/bin/w");
+}
+
+#[test]
+fn enforce_allowed() {
+    let mut ids = [42, 7, 99, 5];
+    let masks = [
+        Allowed::Any,
+        Allowed::One(128),
+        Allowed::Few(vec![10, 20]),
+        Allowed::Bits(vec![0, 1 << 3]),
+    ];
+    apply_allowed(&mut ids, &masks);
+    assert_eq!(ids, [42, 128, 10, 35]);
 }
 
 #[test]

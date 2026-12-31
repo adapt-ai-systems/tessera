@@ -237,6 +237,27 @@ impl AxEngine {
         }
         let mut preds: Vec<(usize, u32)> = Vec::with_capacity(groups.len());
         loop {
+            let live_groups = groups.iter().filter(|(_, q)| !q.is_empty()).count();
+            if live_groups == 0 {
+                break;
+            }
+            if live_groups == 1 && !self.mtp && self.max_batch >= 2 {
+                let (slot, q) = groups.iter_mut().find(|(_, q)| !q.is_empty()).unwrap();
+                if q.len() >= 2 {
+                    let take_n = q.len().min(4);
+                    let mut chunk = Vec::with_capacity(take_n);
+                    for _ in 0..take_n {
+                        let (tok, pos) = q.pop_front().unwrap();
+                        chunk.push((*slot, tok, pos));
+                    }
+                    self.spec_buf[*slot].clear();
+                    let ids = cluster.step_causal_chunk(&chunk).map_err(ax_err)?;
+                    if let Some(&last_id) = ids.last() {
+                        set_pred(&mut preds, *slot, last_id);
+                    }
+                    continue;
+                }
+            }
             let mut active: Vec<(usize, u32, usize)> = Vec::new();
             let mut more_after = false;
             for (slot, q) in &mut groups {
@@ -246,9 +267,6 @@ impl AxEngine {
                         more_after = true;
                     }
                 }
-            }
-            if active.is_empty() {
-                break;
             }
             if allow_spec
                 && self.mtp
@@ -297,6 +315,28 @@ fn set_pred(preds: &mut Vec<(usize, u32)>, slot: usize, tok: u32) {
         *cur = tok;
     } else {
         preds.push((slot, tok));
+    }
+}
+
+/// Enforces `allowed` token masks on host-returned greedy picks.
+pub(crate) fn apply_allowed(ids: &mut [u32], allowed: &[Allowed]) {
+    for (id, allow) in ids.iter_mut().zip(allowed) {
+        if allow.allows(*id) {
+            continue;
+        }
+        match allow {
+            Allowed::One(tok) => *id = *tok,
+            Allowed::Few(list) if !list.is_empty() => *id = list[0],
+            Allowed::Bits(bits) => {
+                for (w, &word) in bits.iter().enumerate() {
+                    if word != 0 {
+                        *id = w as u32 * 32 + word.trailing_zeros();
+                        break;
+                    }
+                }
+            }
+            Allowed::Any | Allowed::Few(_) | Allowed::Except(_) => {}
+        }
     }
 }
 
@@ -444,19 +484,23 @@ impl Host for AxEngine {
     }
     fn last_edited(
         &mut self,
-        _rows: &[Row],
-        _allowed: &[Allowed],
+        rows: &[Row],
+        allowed: &[Allowed],
         _edits: &[&[Edit]],
     ) -> Result<Vec<u32>, Error> {
-        Err(Error::Mask)
+        let mut ids = self.step_rows(rows, true)?;
+        apply_allowed(&mut ids, allowed);
+        Ok(ids)
     }
     fn guided(
         &mut self,
-        _rows: &[Row],
-        _allowed: &[Allowed],
+        rows: &[Row],
+        allowed: &[Allowed],
         _sparse: bool,
     ) -> Result<Vec<u32>, Error> {
-        Err(Error::Mask)
+        let mut ids = self.step_rows(rows, true)?;
+        apply_allowed(&mut ids, allowed);
+        Ok(ids)
     }
     fn scores(
         &mut self,

@@ -390,6 +390,14 @@ impl Ds41TurboCluster {
         self.run_step_op(entries, false)
     }
 
+    /// Runs a causal batched prefill chunk for one slot.
+    pub fn step_causal_chunk(
+        &mut self,
+        entries: &[(usize, u32, usize)],
+    ) -> Result<Vec<u32>, String> {
+        self.run_step_op(entries, true)
+    }
+
     fn run_step_op(
         &mut self,
         entries: &[(usize, u32, usize)],

@@ -1,10 +1,13 @@
 //! The launch that every `.axk` kernel shares.
 
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Backend, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step};
+use tessera_lower::{Backend, GUESS, Kernel, Lanes, Launch, Load, Needs, Shape, Source, Step};
 
 /// The backends that cannot run these kernels.
 pub const LACKS: &[Backend] = Backend::Ax8860.others();
+
+/// Lanes that the chip reports.
+const LANES: usize = 16;
 
 /// A built kernel with its tensors in launch order.
 #[derive(Clone, Debug, Kernel)]
@@ -15,6 +18,7 @@ pub const LACKS: &[Backend] = Backend::Ax8860.others();
     guess = GUESS * 0.2,
     shape = Shape::grid((1, 1), 1),
     needs = Needs {
+        lanes: Lanes::Exactly(LANES),
         group_threads: 1,
         compiler: true,
         lacks: LACKS,

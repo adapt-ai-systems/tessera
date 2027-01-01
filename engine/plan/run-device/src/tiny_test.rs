@@ -237,6 +237,11 @@ impl TinyDevice {
         let s = self.state();
         (s.allocs, s.frees, s.compiles, s.captures, s.replays)
     }
+    /// Graph captures and replays.
+    pub fn cap_replays(&self) -> (usize, usize) {
+        let s = self.state();
+        (s.captures, s.replays)
+    }
     fn sync_lanes(&self, full: bool) -> Result<Option<f64>, GpuError> {
         let mut s = self.state();
         assert!(!s.gated, "finish while gated");
@@ -647,6 +652,12 @@ pub fn step_of(lane: u8, kernel: KernelRef, reads: Vec<Slot>, write: Slot) -> St
 pub fn settings(kernels: Option<PathBuf>) -> Settings {
     let mut s = host();
     (s.memory, s.kernels) = (Memory::Off, kernels);
+    s
+}
+/// Weight streaming under a `memory` byte budget.
+pub(crate) fn stream_settings(memory: u64, staging: bool) -> Settings {
+    let mut s = Settings::default();
+    (s.memory, s.weight_streaming, s.weight_staging) = (Memory::Bytes(memory), true, staging);
     s
 }
 pub fn held(r: &dyn Run, slot: Slot, at: usize) -> Vec<u8> {

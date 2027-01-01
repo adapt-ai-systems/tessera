@@ -1,3 +1,25 @@
+use crate::device::Runner;
+use crate::tiny_test::{TinyDevice, kept_info, lock_ctx};
+use std::sync::Arc;
+use tessera_lower::{Plan, Slot};
+use tessera_run::Run;
+
+fn plan(a: usize, b: usize, kept: bool) -> Arc<Plan> {
+    let mut p = Plan::default();
+    (p.id, p.zones, p.buffers) = (Plan::fresh(), vec![0, 0], vec![a, b]);
+    let s0 = Slot::floats(0, a / 4);
+    if kept {
+        (p.kept, p.kept_info) = (vec![(0, s0)], vec![kept_info(1, (a / 16) as u32, 4, 16)]);
+    } else {
+        p.inputs = vec![s0];
+    }
+    Arc::new(p)
+}
+
+fn open(p: &Arc<Plan>) -> Runner<TinyDevice> {
+    Runner::<TinyDevice>::new((**p).clone(), &Default::default()).unwrap()
+}
+
 #[test]
 #[should_panic(expected = "dev snap past snap")]
 fn snap_at_overflow_panics() {
@@ -26,25 +48,11 @@ fn metal_no_zero() {
 }
 #[test]
 fn kept_resize_drops() {
-    use crate::tiny_test::{TinyDevice, kept_info, lock_ctx};
-    use std::sync::Arc;
-    use tessera_lower::{Plan, Slot};
-    use tessera_run::Run;
     let (_g, ctx) = lock_ctx();
     (ctx.state().unified, ctx.state().mapped) = (true, true);
-    let mk = |k, s| {
-        Arc::new(Plan {
-            id: Plan::fresh(),
-            zones: vec![0, 0],
-            buffers: vec![k, s],
-            kept: vec![(0, Slot::floats(0, k / 4))],
-            kept_info: vec![kept_info(1, (k / 16) as u32, 4, 16)],
-            ..Plan::default()
-        })
-    };
+    let mk = |k, s| plan(k, s, true);
     let (decode, warm, grown) = (mk(4096, 1024), mk(4096, 2 << 20), mk(8192, 1024));
-    let mut r =
-        crate::device::Runner::<TinyDevice>::new((*decode).clone(), &Default::default()).unwrap();
+    let mut r = open(&decode);
     let data = vec![0x5au8; 4096];
     r.held_mut().upload(decode.kept[0].1, &data).unwrap();
     r.replan_shared(Arc::clone(&warm)).unwrap();
@@ -63,28 +71,11 @@ fn kept_resize_drops() {
 
 #[test]
 fn integrated_scratch_and_kept() {
-    use crate::device::Runner;
-    use crate::tiny_test::{TinyDevice, kept_info, lock_ctx};
-    use std::sync::Arc;
-    use tessera_lower::{Plan, Slot};
-    use tessera_run::Run;
     let (_g, ctx) = lock_ctx();
     let mut s = ctx.state();
     (s.integrated, s.unified, s.mapped, s.memory) = (true, false, false, 64 << 30);
     drop(s);
-    let mk = |a, b, k| {
-        let mut p = Plan::default();
-        (p.id, p.zones, p.buffers) = (Plan::fresh(), vec![0, 0], vec![a, b]);
-        let s0 = Slot::floats(0, a / 4);
-        if k {
-            (p.kept, p.kept_info) = (vec![(0, s0)], vec![kept_info(1, (a / 16) as u32, 4, 16)]);
-        } else {
-            p.inputs = vec![s0];
-        }
-        Arc::new(p)
-    };
-    let open =
-        |p: &Arc<Plan>| Runner::<TinyDevice>::new((**p).clone(), &Default::default()).unwrap();
+    let mk = plan;
     let mut r = open(&mk(2048, 4096, false));
     r.replan_shared(mk(16 << 10, 4096, false)).unwrap();
     assert_eq!(r.held().total(), (4 << 20) + 4096);

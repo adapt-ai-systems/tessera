@@ -729,6 +729,7 @@ extern "C" __global__ __launch_bounds__(DSI_FUSED_THREADS, DSI_FUSED_MIN_BLK) vo
 
 #if !defined(DSI_ONLY) || defined(DSI_ONLY_PRUNE_NVF4)
 extern "C" __global__ __launch_bounds__(DSI_FUSED_THREADS, DSI_FUSED_MIN_BLK) void tessera_dsi_prune_nvf4(DSI_BATCH_ARGS) {
+    TESSERA_PDL();
     (void)cand; (void)ih; (void)id; (void)has_cand;
     (void)cand_stride; (void)cand_off; (void)cand_len; (void)bs; (void)k_fmt;
 #if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)

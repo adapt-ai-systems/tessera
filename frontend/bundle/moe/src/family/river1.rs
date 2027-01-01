@@ -24,6 +24,25 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
+fn row_span(
+    name: &str,
+    rows: (usize, usize),
+    stride: usize,
+    len: usize,
+) -> Read<std::ops::Range<usize>> {
+    let lo = rows.0.checked_mul(stride);
+    let hi = rows
+        .0
+        .checked_add(rows.1)
+        .and_then(|e| e.checked_mul(stride));
+    match (lo, hi) {
+        (Some(lo), Some(hi)) if hi <= len => Ok(lo..hi),
+        _ => Err(tessera_checkpoint::Error::DType(format!(
+            "{name}: row range {rows:?} out of bounds"
+        ))),
+    }
+}
+
 /// Injects SSMax table, reverses 4-tap convs, and hooks `(f)` transpose.
 pub(crate) struct River1Offer {
     inner: Box<dyn Offer>,
@@ -62,7 +81,14 @@ impl River1Offer {
         let k = taps.len();
         let mut raw = Vec::with_capacity(k);
         for key in taps {
-            raw.push(self.inner.floats(key)?);
+            let tap = self.inner.floats(key)?;
+            if tap.len() != width {
+                return Err(tessera_checkpoint::Error::DType(format!(
+                    "{key}: conv tap width {} != {width}",
+                    tap.len()
+                )));
+            }
+            raw.push(tap);
         }
         let mut out = vec![0.0f32; width * k];
         for c in 0..width {
@@ -84,9 +110,17 @@ impl River1Offer {
             }
         };
         let k = taps.len();
+        let want = width * elem;
         let mut raw = Vec::with_capacity(k);
         for key in taps {
-            raw.push(self.inner.packed(key)?);
+            let tap = self.inner.packed(key)?;
+            if tap.len() != want {
+                return Err(tessera_checkpoint::Error::DType(format!(
+                    "{key}: conv tap bytes {} != {want}",
+                    tap.len()
+                )));
+            }
+            raw.push(tap);
         }
         let mut out = vec![0u8; width * k * elem];
         for c in 0..width {
@@ -125,6 +159,12 @@ fn collect_convs(slices: &[Slice], kernel: usize) -> HashMap<String, (Vec<String
         }
         let width = parts[0].1.shape[0];
         let stored = parts[0].1.stored;
+        if !parts
+            .iter()
+            .all(|(_, s)| s.shape[0] == width && s.stored == stored)
+        {
+            continue;
+        }
         // Reverse lag order to chronological `[w3, w2, w1, w0]`.
         let taps: Vec<String> = parts
             .into_iter()
@@ -188,9 +228,8 @@ impl Offer for River1Offer {
                 .map(|(sh, _)| sh.get(1).copied().unwrap_or(1))
                 .or_else(|| self.convs.get(name).map(|(t, _, _)| t.len()))
                 .unwrap_or(1);
-            let lo = rows.0 * cols;
-            let hi = (rows.0 + rows.1) * cols;
-            return Ok(all[lo..hi].to_vec());
+            let span = row_span(name, rows, cols, all.len())?;
+            return Ok(all[span].to_vec());
         }
         self.inner.float_rows(name, rows)
     }
@@ -198,15 +237,15 @@ impl Offer for River1Offer {
     fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
         if let Some((shape, v)) = self.synthetic.get(name) {
             let cols = shape.get(1).copied().unwrap_or(1);
-            let lo = rows.0 * cols;
-            let hi = (rows.0 + rows.1) * cols;
-            return Ok(f32_bytes(&v[lo..hi]));
+            let span = row_span(name, rows, cols, v.len())?;
+            return Ok(f32_bytes(&v[span]));
         }
         if let Some((taps, width, stored)) = self.convs.get(name) {
             let all = self.stack_conv_bytes(taps, *width, *stored)?;
             let elem = if stored.name() == "f32" { 4 } else { 2 };
             let stride = taps.len() * elem;
-            return Ok(all[rows.0 * stride..(rows.0 + rows.1) * stride].to_vec());
+            let span = row_span(name, rows, stride, all.len())?;
+            return Ok(all[span].to_vec());
         }
         self.inner.packed_rows(name, rows)
     }
@@ -464,19 +503,19 @@ pub(crate) fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
                 &mut r,
                 &attn,
                 &attn,
-                "w_q w_c sconv_c.weight w_k w_v attn_gate w_o",
+                "w_q w_c sconv_c.weight=sconv_c w_k w_v attn_gate w_o",
             );
         } else {
             push_rules(
                 &mut r,
                 &attn,
                 &attn,
-                "w_q w_k sconv_k.weight w_v attn_gate w_o",
+                "w_q w_k sconv_k.weight=sconv_k w_v attn_gate w_o",
             );
         }
         r.push((
             format!("{at}.sconv_attn.weight"),
-            format!("{at}.sconv_attn.weight"),
+            format!("{at}.sconv_attn"),
         ));
 
         let mlp = format!("{at}.mlp");
@@ -511,10 +550,7 @@ pub(crate) fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
                 push_rules(&mut r, &sp, &sp, "gate=w_gate up=w_up down=w_down");
             }
         }
-        r.push((
-            format!("{at}.sconv_mlp.weight"),
-            format!("{at}.sconv_mlp.weight"),
-        ));
+        r.push((format!("{at}.sconv_mlp.weight"), format!("{at}.sconv_mlp")));
     }
     push_rules(&mut r, "final.mhc", "final.mhc", "projection scale bias");
     push_norm(&mut r, "final", c.has_gated_norm("readout"));

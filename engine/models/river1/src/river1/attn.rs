@@ -79,6 +79,10 @@ pub struct River1Attn {
 impl River1Attn {
     pub(crate) fn declare(m: &Model, p: &mut Vec<PathSeg>, c: &Config, layer: usize) -> Self {
         let is_mla = c.is_mla(layer);
+        assert!(
+            is_mla || !c.is_global(layer) || c.attn.global_kv_heads == c.attn.local_kv_heads,
+            "non-MLA global layers require global_kv_heads == local_kv_heads"
+        );
         let h: DimExpr = Hidden.into();
         let (heads, hd): (DimExpr, DimExpr) = if is_mla {
             (MLA_HEADS.into(), MLA_DIM.into())
@@ -146,6 +150,10 @@ impl River1Attn {
         let x = self.norm.apply(read, c.layer_norm_eps);
         let is_global = c.is_global(layer);
         let is_mla = c.is_mla(layer);
+        assert!(
+            is_mla || !is_global || c.attn.global_kv_heads == c.attn.local_kv_heads,
+            "non-MLA global layers require global_kv_heads == local_kv_heads"
+        );
         let (heads_d, kv_d, hd_d, hd_u64, group): (DimExpr, DimExpr, DimExpr, u64, u64) = if is_mla
         {
             (

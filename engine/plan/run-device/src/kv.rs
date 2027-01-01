@@ -40,35 +40,7 @@ pub(crate) fn alloc_buf<D: Device>(
 }
 /// Default pinned host staging buffer size per rank (64 MiB).
 const STAGE_BYTES: usize = 64 << 20;
-/// Reusable pinned host buffer for batched DMA transfers.
-pub(crate) struct Pinned<D: Device> {
-    ctx: &'static D,
-    host: u64,
-    pub(crate) cap: usize,
-}
-impl<D: Device> Pinned<D> {
-    pub(crate) fn open(ctx: &'static D, bytes: usize) -> Option<Self> {
-        let (host, _) = ctx.pin(bytes).ok()?;
-        Some(Self {
-            ctx,
-            host,
-            cap: bytes,
-        })
-    }
-    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `host` is a live `cap`-byte pinned allocation.
-        unsafe { std::slice::from_raw_parts_mut(self.host as *mut u8, self.cap) }
-    }
-    pub(crate) fn bytes(&self) -> &[u8] {
-        // SAFETY: `host` is a live `cap`-byte pinned allocation.
-        unsafe { std::slice::from_raw_parts(self.host as *const u8, self.cap) }
-    }
-}
-impl<D: Device> Drop for Pinned<D> {
-    fn drop(&mut self) {
-        self.ctx.unpin(self.host);
-    }
-}
+const MAPPED: &str = "pinned buffer is host-mapped";
 struct KeptTensor {
     dev_base: u64,
     span: usize,
@@ -123,15 +95,16 @@ fn page_runs(phys: &[u32]) -> Vec<(usize, u32, usize)> {
 }
 fn ensure_stage<'a, D: Device>(
     ctx: &'static D,
-    stage: &'a mut Option<Pinned<D>>,
+    stage: &'a mut Option<DeviceBuffer<D>>,
     page_bytes: usize,
-) -> Option<&'a mut Pinned<D>> {
+) -> Option<&'a mut DeviceBuffer<D>> {
     if ctx.unified() {
         return None;
     }
-    if stage.as_ref().is_none_or(|s| s.cap < page_bytes) {
+    if stage.as_ref().is_none_or(|s| s.size() < page_bytes) {
         let want = STAGE_BYTES.max(page_bytes);
-        *stage = Pinned::open(ctx, want).or_else(|| Pinned::open(ctx, page_bytes));
+        let pin = |n| DeviceBuffer::pinned(ctx, n).ok();
+        *stage = pin(want).or_else(|| pin(page_bytes));
     }
     stage.as_mut()
 }
@@ -147,7 +120,7 @@ fn chunk_runs(chunk: &[u32]) -> [Vec<(usize, u32, usize)>; 2] {
 pub(crate) fn upload_pages<D: Device>(
     held: &mut Held,
     ctx: &'static D,
-    stage: &mut Option<Pinned<D>>,
+    stage: &mut Option<DeviceBuffer<D>>,
     plan: &Plan,
     phys: &[u32],
     page: usize,
@@ -168,12 +141,12 @@ pub(crate) fn upload_pages<D: Device>(
         }
         return Ok(true);
     };
-    let chunk = (buf.cap / page_bytes).max(1);
+    let chunk = (buf.size() / page_bytes).max(1);
     for (ci, p_chunk) in phys.chunks(chunk).enumerate() {
         let base = ci * chunk * page_bytes;
         let src_chunk = &src[base..base + p_chunk.len() * page_bytes];
         let runs = chunk_runs(p_chunk);
-        let (mut spans, mut rem) = (Vec::new(), buf.bytes_mut());
+        let (mut spans, mut rem) = (Vec::new(), buf.mapped_mut().expect(MAPPED));
         for t in &tensors {
             for &(i0, p0, rlen) in &runs[t.linear as usize] {
                 let bytes = rlen.checked_mul(t.len).expect("kv upload size overflow");
@@ -200,7 +173,7 @@ pub(crate) fn upload_pages<D: Device>(
 pub(crate) fn download_pages<D: Device>(
     held: &Held,
     ctx: &'static D,
-    stage: &mut Option<Pinned<D>>,
+    stage: &mut Option<DeviceBuffer<D>>,
     plan: &Plan,
     phys: &[u32],
     page: usize,
@@ -222,13 +195,13 @@ pub(crate) fn download_pages<D: Device>(
         }
         return Ok(true);
     };
-    let chunk = (buf.cap / page_bytes).max(1);
+    let chunk = (buf.size() / page_bytes).max(1);
     for (ci, p_chunk) in phys.chunks(chunk).enumerate() {
         let base = ci * chunk * page_bytes;
         let dst_chunk = &mut dst[base..base + p_chunk.len() * page_bytes];
         let runs = chunk_runs(p_chunk);
         {
-            let (mut spans, mut rem) = (Vec::new(), buf.bytes_mut());
+            let (mut spans, mut rem) = (Vec::new(), buf.mapped_mut().expect(MAPPED));
             for t in &tensors {
                 for &(_, p0, rlen) in &runs[t.linear as usize] {
                     let (slot, tail) = rem.split_at_mut(rlen * t.len);
@@ -239,7 +212,7 @@ pub(crate) fn download_pages<D: Device>(
             }
             ctx.download_batch(&mut spans)?;
         }
-        let (raw, mut cursor) = (buf.bytes(), 0usize);
+        let (raw, mut cursor) = (buf.mapped().expect(MAPPED), 0usize);
         for t in &tensors {
             for &(i0, _, rlen) in &runs[t.linear as usize] {
                 let bytes = rlen * t.len;

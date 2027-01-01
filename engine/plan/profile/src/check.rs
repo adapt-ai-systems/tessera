@@ -122,6 +122,8 @@ pub struct Collected {
     pub resident: bool,
     pub dynamic_shared: usize,
     pub threads: usize,
+    /// Launched before earlier kernels finish, so it must wait.
+    pub waits: bool,
 }
 
 /// Target architecture string passed to `ptxas --gpu-name`.
@@ -161,14 +163,17 @@ fn compile_groups(entries: &[Collected]) -> BTreeMap<GroupKey<'_>, Vec<usize>> {
 /// Compiler tool versions and paths shared by one report.
 struct Tools {
     sm: String,
+    pdl: bool,
     ptxas: Option<PathBuf>,
     nvrtc: Option<String>,
 }
 
 impl Tools {
     fn resolve(cfg: &CheckConfig) -> Result<Self, Error> {
+        let (major, _, _) = tessera_gpukit::backend::cuda_arch(&cfg.arch)?;
         Ok(Self {
             sm: sm_target(&cfg.arch)?,
+            pdl: major >= 9,
             ptxas: resolve_ptxas(cfg)?,
             nvrtc: nvrtc_tag(),
         })
@@ -321,16 +326,17 @@ fn verify_group(
     }
     let flags: Vec<&str> = first.flags.iter().map(String::as_str).collect();
     let unit = nvrtc_compile(&cfg.arch, &first.entry, &first.source, &flags);
-    let (ptx_bytes, found, assembled, nvrtc_err) = match unit {
+    let (text, found, assembled, nvrtc_err) = match unit {
         Ok(ptx) => {
-            let found = ptx_entries(&String::from_utf8_lossy(&ptx));
+            let text = String::from_utf8_lossy(&ptx).into_owned();
+            let found = ptx_entries(&text);
             let asm = tools
                 .ptxas
                 .as_deref()
                 .map(|bin| run_ptxas(bin, &tools.sm, &ptx, cfg.temp.as_deref()));
-            (ptx.len(), found, asm, None)
+            (text, found, asm, None)
         }
-        Err(e) => (0, Vec::new(), None, Some(e)),
+        Err(e) => (String::new(), Vec::new(), None, Some(e)),
     };
     indices
         .iter()
@@ -340,16 +346,19 @@ fn verify_group(
                 Some(e) => (None, Some(e.clone())),
                 None => {
                     let missing = !found.iter().any(|e| e == &item.entry);
-                    eval_entry(
+                    let (stats, error) = eval_entry(
                         &item.entry,
                         missing,
                         &found,
                         assembled.as_ref(),
                         cfg.max_spills,
-                    )
+                    );
+                    let err =
+                        error.or_else(|| tools.pdl.then(|| early_start(item, &text)).flatten());
+                    (stats, err)
                 }
             };
-            (idx, item_result(item, ptx_bytes, stats, error))
+            (idx, item_result(item, text.len(), stats, error))
         })
         .collect()
 }
@@ -444,6 +453,32 @@ fn nvrtc_compile(arch: &str, name: &str, source: &str, flags: &[&str]) -> Result
         let _ = (arch, name, source, flags);
         Err("this build has no CUDA support (enable feature `cuda`)".into())
     }
+}
+
+/// Whether `entry` waits for earlier kernels.
+fn ptx_waits(ptx: &str, entry: &str) -> bool {
+    let mut inside = false;
+    for line in ptx.lines() {
+        if line.contains(".entry ") {
+            inside = ptx_entries(line).iter().any(|e| e == entry);
+        } else if line.starts_with('}') {
+            inside = false;
+        } else if inside && line.trim_start().starts_with("griddepcontrol.wait") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Error when an early-starting kernel never waits.
+fn early_start(item: &Collected, ptx: &str) -> Option<String> {
+    (item.waits && !ptx_waits(ptx, &item.entry)).then(|| {
+        format!(
+            "`{}` is declared `pdl` but never waits, so it can read unfinished input; \
+             start its body with TESSERA_PDL()",
+            item.entry
+        )
+    })
 }
 
 /// Extracts `.entry <name>` symbols from compiled PTX text.

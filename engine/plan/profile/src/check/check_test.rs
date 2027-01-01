@@ -1,6 +1,6 @@
 use super::{
     CheckConfig, Collected, PtxStats, TempDir, check_source, compile_groups, eval_entry,
-    find_ptxas, parse_ptxas, parse_release, ptx_entries, sm_target, verify,
+    find_ptxas, parse_ptxas, parse_release, ptx_entries, ptx_waits, sm_target, verify,
 };
 use std::collections::HashMap;
 
@@ -92,22 +92,13 @@ fn checks_spills_with_ptxas() {
 
 #[test]
 fn lists_entries() {
-    let ptx = ".visible .entry alpha(\n)\n.entry beta (\n)\n";
+    let ptx = ".visible .entry alpha(\n)\n{\n\tld.global.f32 %f1, [%rd1];\n}\n\
+               .entry beta (\n)\n{\n\tgriddepcontrol.wait;\n}\n";
     assert_eq!(ptx_entries(ptx), vec!["alpha", "beta"]);
-}
-
-#[test]
-fn parses_release_versions() {
-    assert_eq!(
-        parse_release("ptxas: Cuda compilation tools, release 12.8.93, V12.8.93"),
-        Some((12, 8, 93))
-    );
+    assert!(!ptx_waits(ptx, "alpha") && ptx_waits(ptx, "beta") && !ptx_waits(ptx, "wait"));
+    assert_eq!(parse_release("ptxas: release 12.8.93"), Some((12, 8, 93)));
     assert_eq!(parse_release("release 11.5"), Some((11, 5, 0)));
     assert_eq!(parse_release("no release line"), None);
-}
-
-#[test]
-fn checks_targets_and_config() {
     assert_eq!(sm_target("sm_121").unwrap(), "sm_121a");
     assert_eq!(sm_target("sm_86").unwrap(), "sm_86");
     assert!(sm_target("sm_12é").is_err());
@@ -141,7 +132,7 @@ fn checks_sources_offline() {
     assert!(!wrong.ok());
 }
 
-fn collected(entry: &str, source: &str) -> Collected {
+fn collected(entry: &str, source: &str, waits: bool) -> Collected {
     Collected {
         entry: entry.into(),
         rule: "test".into(),
@@ -152,6 +143,7 @@ fn collected(entry: &str, source: &str) -> Collected {
         resident: false,
         dynamic_shared: 0,
         threads: 32,
+        waits,
     }
 }
 
@@ -162,19 +154,16 @@ static_assert(__FILE__[0] == 'a', \"unit name mismatch\");
 extern \"C\" __global__ void alpha(float* y) { y[0] = 1.0f; }
 extern \"C\" __global__ void beta(float* y) { y[0] = 2.0f; }
 ";
-    let items = vec![
-        collected("alpha", shared),
-        collected("alpha.cu", shared),
-        collected("beta", shared),
+    let items = [
+        collected("alpha", shared, false),
+        collected("alpha.cu", shared, false),
+        collected("beta", shared, false),
     ];
     let groups = compile_groups(&items);
     assert_eq!(groups.len(), 2);
-    assert_eq!(
-        groups[&("alpha.cu".into(), shared, &[][..], None)],
-        vec![0, 1]
-    );
-    assert_eq!(groups[&("beta.cu".into(), shared, &[][..], None)], vec![2]);
-    let (mut a, mut b) = (collected("flag_k", "src"), collected("flag_k", "src"));
+    assert_eq!(groups[&("alpha.cu".into(), shared, &[][..], None)], [0, 1]);
+    assert_eq!(groups[&("beta.cu".into(), shared, &[][..], None)], [2]);
+    let (mut a, mut b) = (collected("k", "s", false), collected("k", "s", false));
     a.flags = vec!["-DMY_SCALE=4".into()];
     b.flags = vec!["-DMY_SCALE=8".into()];
     assert_eq!(compile_groups(&[a, b]).len(), 2);
@@ -182,7 +171,10 @@ extern \"C\" __global__ void beta(float* y) { y[0] = 2.0f; }
         return;
     }
     let cfg = offline();
-    let pair = vec![collected("alpha", shared), collected("beta", shared)];
+    let pair = vec![
+        collected("alpha", shared, false),
+        collected("beta", shared, false),
+    ];
     let report = verify(pair, &cfg).unwrap();
     if report.nvrtc.is_none() {
         return;
@@ -190,7 +182,18 @@ extern \"C\" __global__ void beta(float* y) { y[0] = 2.0f; }
     assert_eq!(report.kernels.len(), 2);
     assert!(report.kernels[0].error.is_none(), "{:?}", report.kernels[0]);
     let err = report.kernels[1].error.as_deref().unwrap_or("");
-    let named = err.contains("beta.cu") && err.contains("unit name mismatch");
-    assert!(named, "{err}");
-    assert!(!report.ok());
+    assert!(err.contains("beta.cu") && err.contains("unit name mismatch") && !report.ok());
+    let s = "extern \"C\" __global__ void e(float* y){y[0]=1;}\n\
+             extern \"C\" __global__ void w(float* y){asm volatile(\"griddepcontrol.wait;\":::\"memory\");y[0]=1;}\n";
+    let ws = vec![
+        collected("e", s, false),
+        collected("e", s, true),
+        collected("w", s, true),
+    ];
+    let wr = verify(ws, &cfg).unwrap();
+    let e: Vec<_> = wr.kernels.iter().map(|k| k.error.as_deref()).collect();
+    assert!(e[0].is_none() && e[2].is_none() && e[1].is_some_and(|m| m.contains("never waits")));
+    let mut sm89 = cfg;
+    sm89.arch = "sm_89".into();
+    assert!(verify(vec![collected("e", s, true)], &sm89).unwrap().ok());
 }

@@ -429,20 +429,19 @@ fn ds41_pmx4_zskip_lowering() {
     let g_pre = relu2_moe(8, 4, 768, 4096);
     let g_swi = moe_down_graph(16, [32, 6, 768, 4096], 10.0);
     let p_pre = lower(&g_pre, 0, &[(Rows, 64)], &on).unwrap();
-    assert_eq!(p_pre.steps.last().unwrap().kernel.name(), "ds41_mx4_dmix");
-    assert_eq!(p_pre.steps.last().unwrap().kernel.order(), Order::Any);
+    let s_pre = p_pre.steps.last().unwrap();
+    assert!((s_pre.kernel.name(), s_pre.kernel.order()) == ("ds41_mx4_dmix", Order::Any));
     let g_r2 = moe_relu2_graph(256, [8, 2, 512, 576], 16.0);
     let p_r2 = lower(&g_r2, 0, &[(Rows, 64)], &on).unwrap();
-    assert_eq!(
-        p_r2.steps
-            .iter()
-            .find(|s| s.kernel.source().entry() == "ds41_mx4_r2q_bm64")
-            .unwrap()
-            .kernel
-            .order(),
-        Order::PerConfig
-    );
-    assert_eq!(last_of(&g_swi, 1, &on).kernel.name(), "ds41_pmx4_dmix");
+    let e = |s: &tessera_lower::Step| s.kernel.source().entry() == "ds41_mx4_r2q_bm64";
+    assert!(p_r2.steps.iter().find(|s| e(s)).unwrap().kernel.order() == Order::PerConfig);
+    let (s1, s4) = (last_of(&g_swi, 1, &on), last_of(&g_swi, 4, &on));
+    let mut on_tc = on.clone();
+    on_tc.knobs.parse("cuda_ds41_pmx4:tc=1").unwrap();
+    let s_tc = last_of(&moe_down_graph(16, [32, 6, 512, 576], 10.0), 4, &on_tc);
+    assert!((s1.kernel.name(), s1.kernel.order()) == ("ds41_pmx4_dmix", Order::PerConfig));
+    assert!((s4.kernel.name(), s4.kernel.order()) == ("ds41_pmx4_dgrp", Order::Any));
+    assert!((s_tc.kernel.name(), s_tc.kernel.order()) == ("ds41_pmx4_dgrp_tc", Order::Any));
 }
 
 #[test]

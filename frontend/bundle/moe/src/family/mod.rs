@@ -28,3 +28,6 @@ pub mod mla;
 #[cfg(test)]
 mod mla_test;
 pub mod nemotron_h;
+pub mod river1;
+#[cfg(test)]
+mod river1_test;

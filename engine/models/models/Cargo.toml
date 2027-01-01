@@ -13,4 +13,5 @@ tessera-models-diffusion = { workspace = true }
 tessera-models-ds41 = { workspace = true }
 tessera-models-encoders = { workspace = true }
 tessera-models-moe = { workspace = true }
+tessera-models-river1 = { workspace = true }
 tessera-trace = { workspace = true }

@@ -53,6 +53,7 @@ and tokens.
 <tr><td>&emsp;<a href="models/mistral5">mistral5/</a></td><td>tessera-models-mistral5</td><td>Mistral 5 model description with its MTP drafter</td></tr>
 <tr><td>&emsp;<a href="models/models">models/</a></td><td>tessera-models</td><td>Model descriptions, traced into graphs</td></tr>
 <tr><td>&emsp;<a href="models/moe">moe/</a></td><td>tessera-models-moe</td><td>Latent-attention and routed-expert model descriptions</td></tr>
+<tr><td>&emsp;<a href="models/river1">river1/</a></td><td>tessera-models-river1</td><td>River-1 Base hybrid MLA, SWA, DS-mHC, Engram, and LatentMoE model</td></tr>
 <tr><td colspan="3"><a href="plan"><b>plan/</b></a></td></tr>
 <tr><td>&emsp;<a href="plan/codegen">codegen/</a></td><td>tessera-codegen</td><td>Generates kernel text for every dialect, and counts what it costs</td></tr>
 <tr><td>&emsp;<a href="plan/comm">comm/</a></td><td>tessera-engine-comm</td><td>Moves bytes between ranks over sockets, shared memory or RDMA</td></tr>

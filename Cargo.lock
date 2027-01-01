@@ -4557,6 +4557,7 @@ dependencies = [
  "tessera-models-ds41",
  "tessera-models-encoders",
  "tessera-models-moe",
+ "tessera-models-river1",
  "tessera-trace",
 ]
 
@@ -4684,6 +4685,18 @@ dependencies = [
  "tessera-run-device",
  "tessera-sites",
  "tessera-steps",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-models-river1"
+version = "0.1.0"
+dependencies = [
+ "tessera-graph",
+ "tessera-graph-passes",
+ "tessera-interp",
+ "tessera-models-core",
  "tessera-testkit",
  "tessera-trace",
 ]

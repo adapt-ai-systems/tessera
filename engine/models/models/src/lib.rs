@@ -9,4 +9,5 @@ pub use tessera_models_diffusion::*;
 pub use tessera_models_ds41::*;
 pub use tessera_models_encoders::*;
 pub use tessera_models_moe::*;
+pub use tessera_models_river1::*;
 pub use tessera_trace::hf;

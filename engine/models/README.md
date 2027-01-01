@@ -11,4 +11,5 @@
 <tr><td><a href="mistral5">mistral5/</a></td><td>tessera-models-mistral5</td><td>Mistral 5 model description with its MTP drafter</td></tr>
 <tr><td><a href="models">models/</a></td><td>tessera-models</td><td>Model descriptions, traced into graphs</td></tr>
 <tr><td><a href="moe">moe/</a></td><td>tessera-models-moe</td><td>Latent-attention and routed-expert model descriptions</td></tr>
+<tr><td><a href="river1">river1/</a></td><td>tessera-models-river1</td><td>River-1 Base hybrid MLA, SWA, DS-mHC, Engram, and LatentMoE model</td></tr>
 </table>

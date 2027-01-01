@@ -3,7 +3,7 @@
 use super::fit::{fits, grid_mismatch};
 use super::trace::{Trace, Why};
 use crate::cost::Device;
-use crate::form::{F32_FORM, in_scope};
+use crate::form::{F32_FORM, Load, in_scope};
 use crate::kernels::{AllGather, AllReduce, GatherRows, Narrow, ReduceScatter, Scatter, Widen};
 use crate::rule::{Draft, Read, Rule, RuleBuckets, Ways, term_kind, ways};
 use crate::tree::{T, Term, Tree};
@@ -616,6 +616,27 @@ impl<'a> Cover<'a> {
             })
         {
             return Err(Why::Append);
+        }
+        // Non-writable forms cannot be narrowed from f32.
+        let bad_narrow = |d: &Draft, slot: usize, form: &dyn Load| {
+            form.narrow() && !form.stores() && !d.kernel.emits_at(slot, form)
+        };
+        let last = drafts.len().saturating_sub(1);
+        for (i, d) in drafts.iter().enumerate() {
+            let f = match d.writes {
+                Some(w) => self.tree.node(w).form,
+                None if i == last => self.tree.node(t).form,
+                None => F32_FORM,
+            };
+            let form = d.write_form.unwrap_or(f);
+            if bad_narrow(d, 0, form)
+                || d.also
+                    .iter()
+                    .enumerate()
+                    .any(|(k, &(w, _))| bad_narrow(d, k + 1, self.tree.node(w).form))
+            {
+                return Err(Why::Unwritable);
+            }
         }
         if !barred.is_empty() {
             let names = std::iter::once(rule.name).chain(drafts.iter().map(|d| d.kernel.name()));

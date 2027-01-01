@@ -192,6 +192,11 @@ pub(crate) struct Narrow {
 }
 
 fn narrow_body(k: &Narrow) -> tessera_codegen::ir::Body {
+    assert!(
+        k.form.stores(),
+        "cannot narrow into non-writable form `{}`",
+        k.form.name()
+    );
     match k.form.name() {
         "mxfp8" => narrow_mxfp8_ir(),
         _ if is_wide(k.len, k.form) => cast_x4_ir(F32_FORM, k.form),

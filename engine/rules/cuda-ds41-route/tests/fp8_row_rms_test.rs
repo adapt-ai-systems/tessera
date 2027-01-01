@@ -177,3 +177,138 @@ fn fp8_rms_cuda_parity() {
         assert_eq!(&r8.unwrap()[..16 * 96], &r1.unwrap()[..]);
     }
 }
+
+fn own_ple_graph(layers: u64, heads: u64, hdim: u64) -> Graph {
+    use tessera_graph::{
+        Dim, DimExpr, Entry, EntryKind, Op, Output, Placement, Role, Row, Stage, TensorType,
+        View::*,
+    };
+    use tessera_testkit::graphs::{push_input, push_node};
+    let c = DimExpr::Const;
+    let (r, tot, hd) = (DimExpr::from(Rows), layers * heads * hdim, heads * hdim);
+    let ft = |s| TensorType::new(s, DType::F32);
+    let own_t = |s| {
+        let mut t = ft(s);
+        t.placement = Placement::Owned { axis: 0 };
+        t
+    };
+    let (mut g, mut ins) = (Graph::new(vec![Dim::bounded(Rows, 4096)]), Vec::new());
+    let ple = push_input(&mut g, &mut ins, ft(vec![r.clone(), c(tot)]), Role::Ple);
+    let ws: Vec<_> = (0..layers)
+        .map(|_| push_input(&mut g, &mut ins, ft(vec![c(heads), c(hdim)]), Role::Tokens))
+        .collect();
+    let own = push_node(
+        &mut g,
+        Op::Row(Row(vec![Stage::OwnRows])),
+        vec![ple],
+        own_t(vec![r.clone(), c(tot)]),
+    );
+    let mut outputs = Vec::new();
+    for slot in 0..layers {
+        let sl = push_node(
+            &mut g,
+            Op::View(Slice {
+                axis: 1,
+                start: c(slot * hd),
+                len: c(hd),
+            }),
+            vec![own],
+            own_t(vec![r.clone(), c(hd)]),
+        );
+        let hsh = vec![r.clone(), c(heads), c(hdim)];
+        let rsh = push_node(
+            &mut g,
+            Op::View(Reshape(hsh.clone().into())),
+            vec![sl],
+            own_t(hsh.clone()),
+        );
+        let rms = push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Rms { eps: f32::EPSILON }])),
+            vec![rsh],
+            own_t(hsh.clone()),
+        );
+        let node = push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Mul])),
+            vec![rms, ws[slot as usize]],
+            own_t(hsh),
+        );
+        outputs.push(Output {
+            role: Role::Logits,
+            node,
+        });
+    }
+    g.entries.push(Entry {
+        kind: EntryKind::Step,
+        inputs: ins,
+        outputs,
+    });
+    g
+}
+
+#[test]
+fn fp8_rms_own() {
+    let f96 = named("fp8_row96_bf16").unwrap();
+    let b = BF16_FORM;
+    let p0 = Pins::all(b).activations(b).outputs(b).ple(f96);
+    let g = own_ple_graph(4, 16, 96);
+    let base = gb10_dev(b).pinned(p0).ranked(vec![0, 0]);
+    for rank in 0..2u32 {
+        let dev = base.clone().as_rank(rank);
+        let p = lower(&g, 0, &[(Rows, 160)], &dev).unwrap();
+        let rms: Vec<_> = p
+            .steps
+            .iter()
+            .filter(|s| step_entry(s) == "tessera_fp8_row96_rms")
+            .collect();
+        assert_eq!((p.steps.len(), rms.len()), (4, 4));
+        assert!(
+            p.steps
+                .iter()
+                .all(|s| s.rule != "narrow" && s.write.form.stores())
+        );
+        let off = with_knobs(dev, "cuda_fp8_row_rms", &["enabled=0"]);
+        let po = lower(&g, 0, &[(Rows, 160)], &off).unwrap();
+        assert!(po.steps.iter().all(|s| s.write.form.stores()));
+        assert!(po.steps.iter().any(|s| s.rule == "widen"));
+        assert!(!po.steps.iter().any(|s| s.rule == "narrow"));
+    }
+    // Host TP=2 fallback never narrows into non-writable form.
+    let host_s = Settings::default();
+    let hbase = Device::guess(&host_s)
+        .pinned(Pins::default().ple(f96))
+        .ranked(vec![0, 0]);
+    let rows = 16usize;
+    let raw = pack_fp8_rows(rows, 64, 96);
+    let ple_f32 = Tensor::f32(vec![rows, 6144], f96.unpack_all(&raw));
+    let ws: Vec<_> = (0..4usize)
+        .map(|slot| {
+            let mut rng = Noise(0x51C0 ^ (slot as u64 + 1));
+            let wv = (0..1536).map(|_| rng.draw() * 0.5 + 0.75).collect();
+            Tensor::f32(vec![16, 96], wv)
+        })
+        .collect();
+    let du = |(a, b): (&f32, &f32)| (a.to_bits() as i32 - b.to_bits() as i32).unsigned_abs();
+    for rank in 0..2u32 {
+        let pl = lower(&g, 0, &[(Rows, rows as u64)], &hbase.clone().as_rank(rank)).unwrap();
+        assert!(pl.steps.iter().all(|s| s.write.form.stores()));
+        assert!(!pl.steps.iter().any(|s| s.rule == "narrow"));
+        let mut rt = open(pl.clone(), &host_s).unwrap();
+        rt.write_at(pl.inputs[0], 0, &raw).unwrap();
+        for (i, w) in ws.iter().enumerate() {
+            rt.write(pl.inputs[i + 1], w.view()).unwrap();
+        }
+        rt.submit(0..pl.steps.len()).unwrap();
+        let lo = rank as usize * (rows / 2) * 1536;
+        let hi = lo + (rows / 2) * 1536;
+        for (slot, out_meta) in pl.outputs.iter().enumerate() {
+            let g1 = fp8_rms_graph(4, slot as u64, 16, 96, None);
+            let want = ref_out(&g1, &[], &[ple_f32.clone(), ws[slot].clone()]);
+            let got = rt.read(out_meta.slot).unwrap().view().to_f32().unwrap();
+            assert_eq!(got.len(), hi - lo);
+            let ulp = want[lo..hi].iter().zip(&got).map(du).max().unwrap_or(0);
+            assert!(ulp <= 1, "rank={rank} slot={slot} max_ulp={ulp}");
+        }
+    }
+}

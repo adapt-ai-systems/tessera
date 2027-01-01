@@ -200,7 +200,12 @@ fn cut(x: Node, axis: usize, count: usize, term: Term, args: Vec<T>) -> Node {
     let mut extents = x.extents;
     extents[axis] = Extent::Fixed(count);
     let shape = extents.iter().map(Extent::most).collect();
-    Node::new(term, args, (shape, extents), x.form, x.from)
+    let form = if x.form.dtype().is_float() && !x.form.stores() {
+        writable(x.form)
+    } else {
+        x.form
+    };
+    Node::new(term, args, (shape, extents), form, x.from)
 }
 
 /// Slices replicated args matching an owned arg's leading axis.

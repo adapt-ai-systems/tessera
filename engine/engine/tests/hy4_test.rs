@@ -161,4 +161,38 @@ fn packed_ple_parity() {
         let ple_widen = count(&|s| s.rule == "widen" && s.reads.contains(&ple_slot));
         assert_eq!((rms, ple_widen), (4, 0));
     }
+    // TP=2 owned PLE absorbs all 4 Engram layers on sm_120.
+    let tp2 = {
+        use tessera_graph::{DType, Parts};
+        use tessera_graph_passes::{
+            DEFAULT_MIN_GATHER_ELEMS as MIN_G, MoeShard, own_rows, shard_with,
+        };
+        let base = stepper::<PlainLatent>(&Config::hy4_flash(1, 4096));
+        let sh = shard_with(
+            &base,
+            &Parts::even(2),
+            &|_, _, _, _| true,
+            MoeShard::Tp,
+            MIN_G,
+        )
+        .unwrap()
+        .graph
+        .wired(DType::Bf16);
+        own_rows(&sh).unwrap()
+    };
+    let dv2 = Device::guess(&<_>::default())
+        .on(Platform::preset("cuda", "sm_120").unwrap())
+        .pinned(Pins::all(bf).activations(bf).outputs(bf).ple(f96))
+        .ranked(vec![0, 0]);
+    let d2 = [(Rows, 160), (Picks, 1), (Seqs, 1), (Context, 4096)];
+    for rank in 0..2u32 {
+        let p = lower(&tp2, 0, &d2, &dv2.clone().as_rank(rank)).unwrap();
+        let ple_slot = p.inputs[3];
+        let count =
+            |f: &dyn Fn(&tessera_lower::Step) -> bool| p.steps.iter().filter(|s| f(s)).count();
+        let rms = count(&|s| s.kernel.source().entry() == "tessera_fp8_row96_rms");
+        let ple_widen = count(&|s| s.rule == "widen" && s.reads.contains(&ple_slot));
+        let bad_narrow = count(&|s| s.rule == "narrow" && !s.write.form.stores());
+        assert_eq!((rms, ple_widen, bad_narrow), (4, 0, 0));
+    }
 }

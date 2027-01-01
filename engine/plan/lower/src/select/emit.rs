@@ -136,6 +136,11 @@ impl<'a> Emit<'a> {
 
     /// `v` narrowed from f32 into `form`, cached once.
     fn narrow(&mut self, v: Val, form: &'static dyn Load) -> Val {
+        assert!(
+            form.stores(),
+            "cannot narrow into non-writable form `{}`",
+            form.name()
+        );
         let Value {
             len, home, zone, ..
         } = self.out.values[v.0 as usize];

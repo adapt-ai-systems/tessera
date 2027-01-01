@@ -25,6 +25,8 @@ pub(crate) enum Why {
     KeptOutsideEdge,
     /// The last draft cannot write kept rows.
     Append,
+    /// A draft needs narrowing into a non-writable form.
+    Unwritable,
     Seconds,
     /// This read has no cover in the zone.
     Need(u32),

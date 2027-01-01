@@ -850,11 +850,12 @@ impl Tree<'_> {
                 continue;
             }
             let ok = |m: &&T| !kept.contains(m) && inside.contains(m);
+            use View::{Expand, Reshape, Slice};
             let is_gr = matches!(self.node(n).term, Term::Stage(Stage::GatherRows));
             let view = is_gr
                 || matches!(
                     self.node(n).term,
-                    Term::Op(Op::View(View::Expand { .. } | View::Reshape(_)))
+                    Term::Op(Op::View(Expand { .. } | Reshape(_) | Slice { .. }))
                 );
             let used = us.iter().filter(ok).count();
             let total = self.readers[n.0 as usize] as usize;

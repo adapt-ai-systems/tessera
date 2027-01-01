@@ -51,4 +51,12 @@ fn river1_rules_cover() {
     let stacked = wrapped.floats("layers.0.sconv_attn.weight").unwrap();
     // Chronological [w3, w2, w1, w0] per channel.
     assert_eq!(stacked, vec![31.0, 21.0, 11.0, 1.0, 32.0, 22.0, 12.0, 2.0]);
+    let row1 = wrapped
+        .float_rows("layers.0.sconv_attn.weight", (1, 1))
+        .unwrap();
+    assert_eq!(row1, vec![32.0, 22.0, 12.0, 2.0]);
+    let bytes = wrapped.packed("layers.0.sconv_attn.weight").unwrap();
+    assert_eq!(bytes.len(), 8 * 4);
+    let ss = wrapped.floats("__river1.ssmax").unwrap();
+    assert_eq!(ss, tessera_engine::river1::ssmax_table(16, true));
 }

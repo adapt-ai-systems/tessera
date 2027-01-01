@@ -220,11 +220,10 @@ impl River1Attn {
         if is_global && c.attn.global_ssmax {
             let sc = ssmax.expect("ssmax scale table");
             let r = lead.len() as u32;
-            let sc_exp = sc
-                .reshape(cat(lead, [1u64.into(), 1u64.into()]))
-                .expand(r, heads_d.clone())
-                .expand(r + 1, hd_d.clone());
-            q = q.mul(&sc_exp);
+            let to: Vec<u32> = [r].into_iter().chain(0..r).chain([r + 1]).collect();
+            let back: Vec<u32> = (1..=r).chain([0, r + 1]).collect();
+            let sc_exp = sc.reshape(cat(lead, [1u64.into()])).expand(r, hd_d.clone());
+            q = q.permute(&to).mul(&sc_exp).permute(&back);
         }
 
         let scale = 1.0 / (hd_u64 as f32).sqrt();

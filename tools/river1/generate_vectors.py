@@ -168,30 +168,45 @@ def gen_primitive_a(cfg_mod, num_mod, mdl_mod) -> dict:
     fill_module_params(attn_f32, gen, scale=0.2)
 
     attn_bf16 = mdl_mod.River1Attention(cfg, layer_idx=3)
+    attn_off_f32 = mdl_mod.River1Attention(
+        cfg_mod.River1Config(**{**cfg.to_dict(), "global_ssmax": False}), layer_idx=3
+    )
+    attn_off_bf16 = mdl_mod.River1Attention(
+        cfg_mod.River1Config(**{**cfg.to_dict(), "global_ssmax": False}), layer_idx=3
+    )
     with torch.no_grad():
-        for (n1, p1), (n2, p2) in zip(attn_f32.named_parameters(), attn_bf16.named_parameters()):
+        for (n1, p1), (n2, p2), (_, p3), (_, p4) in zip(
+            attn_f32.named_parameters(),
+            attn_bf16.named_parameters(),
+            attn_off_f32.named_parameters(),
+            attn_off_bf16.named_parameters(),
+        ):
             assert n1 == n2
             p2.data.copy_(p1.data.to(torch.bfloat16))
+            p3.data = p1.data.clone()
+            p4.data.copy_(p1.data.to(torch.bfloat16))
 
     t_len = 8
     read_f32 = rand_tensor(gen, (t_len, 64), 0.3)
     read_bf16 = read_f32.to(torch.bfloat16)
     pos_zero = torch.arange(t_len, dtype=torch.long)
-    pos_clip = torch.arange(4092, 4092 + t_len, dtype=torch.long)
+    # Start at pos=0 so doc_pos = pos_clip genuinely crosses 4095 -> 4096 -> 1M.
+    pos_clip = torch.tensor(
+        [0, 4095, 4096, 8192, 32768, 65536, 262144, 1048575], dtype=torch.long
+    )
     docs = torch.zeros(t_len, dtype=torch.long)
 
-    def run_attn(mod, read, pos):
+    def run_attn(mod, read, pos, d_ids=docs, sizes=(5, 1, 1, 1)):
         with torch.no_grad():
-            full_out = mod(read, pos, docs, linear_fn=plain_linear, contract=contract, layer_cache=None)
-            # Also verify chunked [5, 1, 1, 1] incremental decode matches full prefill
+            full_out = mod(read, pos, d_ids, linear_fn=plain_linear, contract=contract, layer_cache=None)
             lcache = mdl_mod._River1LayerCache()
             chunks = []
             cur = 0
-            for sz in (5, 1, 1, 1):
+            for sz in sizes:
                 c_out = mod(
                     read[cur : cur + sz],
                     pos[cur : cur + sz],
-                    docs[cur : cur + sz],
+                    d_ids[cur : cur + sz],
                     linear_fn=plain_linear,
                     contract=contract,
                     layer_cache=lcache,
@@ -204,8 +219,55 @@ def gen_primitive_a(cfg_mod, num_mod, mdl_mod) -> dict:
 
     out0_f32, ch0_f32, diff0_f32 = run_attn(attn_f32, read_f32, pos_zero)
     outc_f32, chc_f32, diffc_f32 = run_attn(attn_f32, read_f32, pos_clip)
+    outc_off_f32, _, _ = run_attn(attn_off_f32, read_f32, pos_clip)
     out0_bf16, ch0_bf16, diff0_bf16 = run_attn(attn_bf16, read_bf16, pos_zero)
     outc_bf16, chc_bf16, diffc_bf16 = run_attn(attn_bf16, read_bf16, pos_clip)
+    outc_off_bf16, _, _ = run_attn(attn_off_bf16, read_bf16, pos_clip)
+    clip_delta_f32 = float((outc_f32 - outc_off_f32).abs().max().item())
+    clip_delta_bf16 = float((outc_bf16.float() - outc_off_bf16.float()).abs().max().item())
+    assert clip_delta_f32 > 1e-2, f"clipped ssmax inactive in f32: {clip_delta_f32}"
+    assert clip_delta_bf16 > 1e-2, f"clipped ssmax inactive in bf16: {clip_delta_bf16}"
+
+    # A3: Contiguous active ssmax > 1.0 (unclipped, T=64) for forward + step parity.
+    cfg_un = cfg_mod.River1Config(**{**cfg.to_dict(), "global_ssmax_clipped": False})
+    cfg_un_off = cfg_mod.River1Config(**{**cfg.to_dict(), "global_ssmax": False})
+    attn_un_f32 = mdl_mod.River1Attention(cfg_un, layer_idx=3)
+    cast_module_params(attn_un_f32, torch.float32)
+    fill_module_params(attn_un_f32, gen, scale=0.32)
+    attn_un_bf16 = mdl_mod.River1Attention(cfg_un, layer_idx=3)
+    attn_un_off_f32 = mdl_mod.River1Attention(cfg_un_off, layer_idx=3)
+    attn_un_off_bf16 = mdl_mod.River1Attention(cfg_un_off, layer_idx=3)
+    with torch.no_grad():
+        for (_, p1), (_, p2), (_, p3), (_, p4) in zip(
+            attn_un_f32.named_parameters(),
+            attn_un_bf16.named_parameters(),
+            attn_un_off_f32.named_parameters(),
+            attn_un_off_bf16.named_parameters(),
+        ):
+            p2.data.copy_(p1.data.to(torch.bfloat16))
+            p3.data = p1.data.clone()
+            p4.data.copy_(p1.data.to(torch.bfloat16))
+    t_un = 64
+    read_un_f32 = rand_tensor(gen, (t_un, 64), 0.5)
+    read_un_bf16 = read_un_f32.to(torch.bfloat16)
+    pos_un = torch.arange(t_un, dtype=torch.long)
+    docs_un = torch.zeros(t_un, dtype=torch.long)
+    outu_f32, chu_f32, diffu_f32 = run_attn(
+        attn_un_f32, read_un_f32, pos_un, docs_un, (40, 8, 8, 8)
+    )
+    outu_off_f32, _, _ = run_attn(
+        attn_un_off_f32, read_un_f32, pos_un, docs_un, (40, 8, 8, 8)
+    )
+    outu_bf16, chu_bf16, diffu_bf16 = run_attn(
+        attn_un_bf16, read_un_bf16, pos_un, docs_un, (40, 8, 8, 8)
+    )
+    outu_off_bf16, _, _ = run_attn(
+        attn_un_off_bf16, read_un_bf16, pos_un, docs_un, (40, 8, 8, 8)
+    )
+    un_delta_f32 = float((outu_f32 - outu_off_f32).abs().max().item())
+    un_delta_bf16 = float((outu_bf16.float() - outu_off_bf16.float()).abs().max().item())
+    assert un_delta_f32 > 1e-2, f"unclipped ssmax inactive in f32: {un_delta_f32}"
+    assert un_delta_bf16 > 1e-2, f"unclipped ssmax inactive in bf16: {un_delta_bf16}"
 
     def export_weights(mod):
         return {
@@ -254,6 +316,8 @@ def gen_primitive_a(cfg_mod, num_mod, mdl_mod) -> dict:
                 "chunk_max_abs_diff_zero": diff0_f32,
                 "out_pos_clip": pack_tensor(outc_f32),
                 "out_pos_clip_chunked": pack_tensor(chc_f32),
+                "out_pos_clip_ssmax_off": pack_tensor(outc_off_f32),
+                "clip_vs_ssmax_off_max_abs_diff": clip_delta_f32,
                 "chunk_max_abs_diff_clip": diffc_f32,
             },
             "bf16": {
@@ -264,7 +328,46 @@ def gen_primitive_a(cfg_mod, num_mod, mdl_mod) -> dict:
                 "chunk_max_abs_diff_zero": diff0_bf16,
                 "out_pos_clip": pack_tensor(outc_bf16),
                 "out_pos_clip_chunked": pack_tensor(chc_bf16),
+                "out_pos_clip_ssmax_off": pack_tensor(outc_off_bf16),
+                "clip_vs_ssmax_off_max_abs_diff": clip_delta_bf16,
                 "chunk_max_abs_diff_clip": diffc_bf16,
+            },
+        },
+        "a3_global_mla_ssmax_active": {
+            "config": {
+                "hidden_size": 64,
+                "num_heads": 4,
+                "global_mla_latent_dim": 16,
+                "global_mla_kv_heads": 2,
+                "global_mla_head_dim": 16,
+                "qk_norm_eps": 1e-6,
+                "qk_mult": 1.3,
+                "exclusive_self_attention_eps": 1e-6,
+                "short_conv_kernel": 4,
+                "layer_norm_eps": 1e-5,
+                "rope_on_global_layers": False,
+                "global_ssmax": True,
+                "global_ssmax_clipped": False,
+            },
+            "positions": pack_tensor(pos_un),
+            "docs": pack_tensor(docs_un),
+            "f32": {
+                "weights": export_weights(attn_un_f32),
+                "read": pack_tensor(read_un_f32),
+                "out": pack_tensor(outu_f32),
+                "out_chunked": pack_tensor(chu_f32),
+                "out_ssmax_off": pack_tensor(outu_off_f32),
+                "active_vs_ssmax_off_max_abs_diff": un_delta_f32,
+                "chunk_max_abs_diff": diffu_f32,
+            },
+            "bf16": {
+                "weights": export_weights(attn_un_bf16),
+                "read": pack_tensor(read_un_bf16),
+                "out": pack_tensor(outu_bf16),
+                "out_chunked": pack_tensor(chu_bf16),
+                "out_ssmax_off": pack_tensor(outu_off_bf16),
+                "active_vs_ssmax_off_max_abs_diff": un_delta_bf16,
+                "chunk_max_abs_diff": diffu_bf16,
             },
         },
     }

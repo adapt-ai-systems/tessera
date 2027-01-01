@@ -235,6 +235,9 @@ Docker reads only this file format.""" },
     { path = "frontend/tern/src/chat.css", reason = """\
 The look of the tesserax chat composer inside Tern. \
 Tern takes a program's style as CSS text, so this sheet cannot be Rust.""" },
+    { path = "tools/river1/generate_vectors.py", reason = """\
+Fork-only River-1 golden vector generator against upstream PyTorch modeling_river1.py. \
+Isolated commit to drop before upstream PR.""" },
 ]
 
 # Rules that report in the findings and do not fail the run.

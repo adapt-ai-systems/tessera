@@ -22,7 +22,8 @@ fn conv_xsa_parity() {
         vec![],
     );
     let [wq, wk, wv] = [0; 3].map(|_| Linear::declare(&m, &mut p, &[h.clone(), hd.clone()]));
-    let wo = Linear::declare(&m, &mut p, &[hd.clone(), h.clone()]);
+    let [wc, wo] =
+        [&[h.clone(), h.clone()], &[hd.clone(), h.clone()]].map(|s| Linear::declare(&m, &mut p, s));
     let sca = Taps::declare(&m, &mut p, &[h.clone(), c(4)]);
     let kv_ty = TensorType::new([Seqs, Context, Heads, HeadDim], DType::F32);
     let [kc, vc] = [0; 2].map(|_| m.kept(kv_ty.clone()));
@@ -32,7 +33,9 @@ fn conv_xsa_parity() {
     ));
     let (f, i) = (floats([Rows, Hidden]), ids([Rows]));
     let [x, sl, pos, ss] = m.entry(EntryKind::Step, [f, i.clone(), i, floats([Rows])]);
-    let [q, k, v] = [&wq, &wk, &wv].map(|w| x.matmul(w).reshape([Rows, Heads, HeadDim]));
+    let q = x.matmul(&wq).reshape([Rows, Heads, HeadDim]);
+    let lat = x.matmul(&wc);
+    let [k, v] = [&wk, &wv].map(|w| lat.matmul(w).reshape([Rows, Heads, HeadDim]));
     let sc = ss
         .reshape(Shape(vec![Rows.into(), c(1)]))
         .expand(1, HeadDim);
@@ -57,7 +60,7 @@ fn conv_xsa_parity() {
         let sh = shard(&g, &parts).unwrap();
         let w: Vec<_> = sh.graph.weights.iter().map(|w| w.ty.placement).collect();
         let k: Vec<_> = sh.graph.kept.iter().map(|k| k.placement).collect();
-        assert!(sh.whole.is_empty() && w == [p0, p0, p0, p1, rp] && k == [p2, p2, rp]);
+        assert!(sh.whole.is_empty() && w == [p0, p0, p0, rp, p1, rp] && k == [p2, p2, rp]);
         let got = run_parts(&sh.graph, &ws, 0, &ins, &parts).unwrap();
         let d = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
         assert!(d < 1e-4, "tp={ranks} diff={d}");

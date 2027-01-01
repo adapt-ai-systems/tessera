@@ -3,7 +3,7 @@
 use super::coalesce::insert_before;
 use super::summed_k::{Tx, count_uses, refresh_regions};
 use super::{
-    Fit, Whole, adopt, collect_split, insert_sum, open, retype_node, settle, whole_weight,
+    Fit, Whole, adopt, collect_split, insert_sum, open, returns, retype_node, settle, whole_weight,
 };
 use tessera_graph::{
     DimExpr, Graph, Node, NodeId, Numerics, Op, Placement, Shape, Stage, TensorType, View,
@@ -99,10 +99,25 @@ fn insert_inside(g: &mut Graph, at: NodeId, node: Node) {
     }
 }
 
+/// Whether reading `base` at `at` preserves every region boundary.
+fn region_safe(g: &Graph, base: NodeId, o_id: NodeId, at: NodeId) -> bool {
+    g.regions.iter().all(|r| {
+        let base_in = r.start <= base && base < r.end;
+        let at_in = r.start <= at && at < r.end;
+        let o_in = r.start <= o_id && o_id < r.end;
+        let leaks = base_in && !at_in && !r.outputs.contains(&base);
+        let changes_named = at_in && r.named.is_some() && (!base_in || !o_in);
+        !leaks && !changes_named
+    })
+}
+
 /// Rewrites `at` to permute its split axis to zero.
 fn rewrite_clash(g: &mut Graph, partial: &Graph, at: usize) -> Option<usize> {
     let (x_id, o_id, split_axis) = find_clash(partial, at)?;
     let (base, outer) = peel_expand(g, o_id, split_axis)?;
+    if !region_safe(g, base, o_id, NodeId(at as u32)) {
+        return None;
+    }
     let rank = partial.node(x_id).ty.rank();
     let base_ty = partial.node(base).ty.clone();
     let mut drop_dims = base_ty.shape.0.clone();
@@ -188,6 +203,58 @@ fn typed_prefix(g: &Graph) -> Option<(usize, Graph)> {
     None
 }
 
+/// Splits 2D weight `w` on axis 1 and sums users.
+fn sum_weight(tried: &mut Graph, w: u32, head_in: &mut NodeId, cur_id: &mut NodeId) {
+    tried.weights[w as usize].ty.placement = Placement::split(1);
+    let mut users: Vec<NodeId> = (0..tried.nodes.len())
+        .filter(|&i| {
+            tried.nodes[i].op == Op::Matmul
+                && tried.nodes[i]
+                    .args
+                    .get(1)
+                    .is_some_and(|&a| tried.node(a).op == Op::Weight(w))
+        })
+        .map(|i| NodeId(i as u32))
+        .collect();
+    users.reverse();
+    for target in users {
+        insert_sum(tried, target, Some(Numerics::default()));
+        if target < *head_in {
+            head_in.0 += 1;
+        }
+        if target < *cur_id {
+            cur_id.0 += 1;
+        }
+    }
+}
+
+/// Whether `nid` is a returning or low-rank coupled matmul.
+fn coupled_down(partial: &Graph, out: &Graph, nid: NodeId) -> bool {
+    let node = partial.node(nid);
+    if node.op != Op::Matmul || !whole_weight(partial, node.args[1], 2) {
+        return false;
+    }
+    let x = partial.node(node.args[0]);
+    if !matches!(
+        x.ty.placement,
+        Placement::Split { axis, .. } if axis as usize + 1 == x.ty.rank()
+    ) {
+        return false;
+    }
+    let uses = count_uses(partial);
+    returns(partial, &uses, nid)
+        || partial.nodes.iter().any(|up| {
+            up.op == Op::Matmul
+                && up.args[0] == nid
+                && matches!(
+                    partial.node(up.args[1]).op,
+                    Op::Weight(w)
+                        if partial.weights[w as usize].ty.placement
+                            != out.weights[w as usize].ty.placement
+                )
+        })
+}
+
 /// Rolls back `tx` and retries with broadcast-expand permutes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn split_broadcast(
@@ -208,34 +275,15 @@ pub(super) fn split_broadcast(
         tried.weights[w].ty.placement = Placement::split(0);
     }
     for w in weights {
-        tried.weights[w as usize].ty.placement = Placement::split(1);
-        let mut users: Vec<NodeId> = (0..tried.nodes.len())
-            .filter(|&i| {
-                tried.nodes[i].op == Op::Matmul
-                    && tried.nodes[i]
-                        .args
-                        .get(1)
-                        .is_some_and(|&a| tried.node(a).op == Op::Weight(w))
-            })
-            .map(|i| NodeId(i as u32))
-            .collect();
-        users.reverse();
-        for target in users {
-            insert_sum(&mut tried, target, Some(Numerics::default()));
-            if target < head_in {
-                head_in.0 += 1;
-            }
-            if target < cur_id {
-                cur_id.0 += 1;
-            }
-        }
+        sum_weight(&mut tried, w, &mut head_in, &mut cur_id);
     }
+    let limit = out.nodes.len().max(256);
     let mut rewrites = 0usize;
     while let Some((at, partial)) = typed_prefix(&tried) {
-        if rewrites < 16
+        if rewrites < limit
             && let Some(added) = rewrite_clash(&mut tried, &partial, at)
         {
-            if at < head_in.0 as usize {
+            if at <= head_in.0 as usize {
                 head_in.0 += added as u32;
             }
             if at < cur_id.0 as usize {
@@ -245,22 +293,10 @@ pub(super) fn split_broadcast(
             continue;
         }
         let nid = NodeId(at as u32);
-        let coupled = partial.node(nid).op == Op::Matmul
-            && whole_weight(&partial, partial.node(nid).args[1], 2)
-            && matches!(
-                partial.node(partial.node(nid).args[0]).ty.placement,
-                Placement::Split { axis, .. }
-                    if axis as usize + 1 == partial.node(partial.node(nid).args[0]).ty.rank()
-            );
-        if coupled && let Op::Weight(w) = tried.node(tried.node(nid).args[1]).op {
-            tried.weights[w as usize].ty.placement = Placement::split(1);
-            insert_sum(&mut tried, nid, Some(Numerics::default()));
-            if nid < head_in {
-                head_in.0 += 1;
-            }
-            if nid < cur_id {
-                cur_id.0 += 1;
-            }
+        if coupled_down(&partial, out, nid)
+            && let Op::Weight(w) = tried.node(tried.node(nid).args[1]).op
+        {
+            sum_weight(&mut tried, w, &mut head_in, &mut cur_id);
             continue;
         }
         break;

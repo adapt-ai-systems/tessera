@@ -96,7 +96,10 @@ fn lists_entries() {
                .entry beta (\n)\n{\n\tgriddepcontrol.wait;\n}\n";
     assert_eq!(ptx_entries(ptx), vec!["alpha", "beta"]);
     assert!(!ptx_waits(ptx, "alpha") && ptx_waits(ptx, "beta") && !ptx_waits(ptx, "wait"));
-    assert_eq!(parse_release("ptxas: release 12.8.93"), Some((12, 8, 93)));
+    assert_eq!(
+        parse_release("ptxas: Cuda compilation tools, release 12.8.93, V12.8.93"),
+        Some((12, 8, 93))
+    );
     assert_eq!(parse_release("release 11.5"), Some((11, 5, 0)));
     assert_eq!(parse_release("no release line"), None);
     assert_eq!(sm_target("sm_121").unwrap(), "sm_121a");

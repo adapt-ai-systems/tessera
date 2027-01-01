@@ -239,6 +239,7 @@ fn collect_step(step: &Step, out: &mut BTreeMap<(String, String), Collected>) {
         return;
     }
     let key = (entry.clone(), source.clone());
+    let waits = kind == "made" || step.kernel.pdl();
     let resident = step.kernel.resident().is_some();
     let dynamic_shared = step
         .kernel
@@ -251,6 +252,7 @@ fn collect_step(step: &Step, out: &mut BTreeMap<(String, String), Collected>) {
     out.entry(key)
         .and_modify(|item| {
             item.resident |= resident;
+            item.waits |= waits;
             item.dynamic_shared = item.dynamic_shared.max(dynamic_shared);
             item.threads = item.threads.max(threads);
         })
@@ -264,6 +266,7 @@ fn collect_step(step: &Step, out: &mut BTreeMap<(String, String), Collected>) {
             resident,
             dynamic_shared,
             threads,
+            waits,
         });
 }
 

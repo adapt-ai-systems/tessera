@@ -61,6 +61,7 @@ fn collected(entry: &str, source: &str) -> Collected {
         resident: false,
         dynamic_shared: 0,
         threads: 32,
+        waits: false,
     }
 }
 

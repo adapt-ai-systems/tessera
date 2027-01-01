@@ -1,5 +1,6 @@
 //! Replays a plan on any GPU over the device traits.
 
+use crate::kv::{download_pages, upload_pages};
 use crate::lanes::{LaneEvents, LaneSync, lanes_of};
 use crate::paged::{KvMem, Pager};
 use std::cell::{Cell, RefCell};
@@ -691,8 +692,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             page_weight(weight: u32, file: &Arc<dyn Filed>) -> Result<bool, Error> { self.shelve(weight, file) };
             upload_weight(weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> { self.upload_weight_impl(weight, slot, bytes, None) };
             upload_held_weight(w: u32, p: Option<u8>, s: Slot, n: usize, b: &[u8]) -> Result<(), Error> { self.upload_held_weight_impl(w, p, s, n, b, None) };
-            download_kept_pages(p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> { self.check_ready()?; self.kv.download(self.ctx, &self.base, p, g, dst) };
-            upload_kept_pages(p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> { self.check_ready()?; self.kv.upload(self.ctx, &mut self.base, p, g, src) };
+            download_kept_pages(p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> { self.check_ready()?; download_pages(&self.base.held, self.ctx, &mut self.kv.stage, &self.base.plan, p, g, dst) };
+            upload_kept_pages(p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> { self.check_ready()?; upload_pages(&mut self.base.held, self.ctx, &mut self.kv.stage, &self.base.plan, p, g, src) };
             take_host_kv() -> Option<SavedKv> { self.kv.take() };
             stash_host_kv(pool: Option<SavedKv>) -> () { self.kv.stash(pool); };
             move_kv_pages(kind: tessera_mem::Move, p: &[(u32, u32)]) -> Result<bool, Error> { self.check_ready()?; self.kv.copy(&self.base.held, &self.base.plan, kind, p) };

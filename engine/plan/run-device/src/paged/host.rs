@@ -8,7 +8,6 @@ use tessera_mem::{Move, pair_runs};
 use tessera_run::Error;
 use tessera_run::held::Held;
 use tessera_run::host_layout::host_layout;
-use tessera_run::run::Base;
 use tessera_run::{Backed, HostPool, SavedKv, SharedPool};
 
 /// Pinned device-mapped host KV pool for `TIER_HOST` reads.
@@ -264,28 +263,6 @@ pub(crate) struct KvMem<D: Device> {
 crate::device_default!(KvMem, stage, host, saved);
 
 impl<D: Device> KvMem<D> {
-    pub(crate) fn download(
-        &mut self,
-        ctx: &'static D,
-        base: &Base,
-        p: &[u32],
-        g: usize,
-        dst: &mut [u8],
-    ) -> Result<bool, Error> {
-        crate::kv::download_pages(&base.held, ctx, &mut self.stage, &base.plan, p, g, dst)
-    }
-
-    pub(crate) fn upload(
-        &mut self,
-        ctx: &'static D,
-        base: &mut Base,
-        p: &[u32],
-        g: usize,
-        src: &[u8],
-    ) -> Result<bool, Error> {
-        crate::kv::upload_pages(&mut base.held, ctx, &mut self.stage, &base.plan, p, g, src)
-    }
-
     pub(crate) fn open(
         &mut self,
         ctx: &'static D,

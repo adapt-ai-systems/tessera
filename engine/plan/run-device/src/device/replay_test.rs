@@ -1,9 +1,11 @@
 use super::Runner;
 use super::io_stage::{IoStage, MIN_STAGE_BYTES};
 use super::l2::l2_persist_bytes_for;
-use crate::tiny_test::{TinyDevice, kept_info, loaded, lock_ctx, make_plan, resident, step_of};
+use crate::tiny_test::{
+    TinyDevice, kept_info, loaded, lock_ctx, make_plan, resident, step_of, stream_settings,
+};
 use std::sync::{Arc, MutexGuard};
-use tessera_engine_settings::{Memory, Settings};
+use tessera_engine_settings::Settings;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::Device;
 use tessera_lower::{
@@ -534,10 +536,11 @@ fn stage_drop_unpins() {
     drop(stage);
     assert_eq!(ctx.state().unpins, unpins + 1);
 }
-pub(crate) fn kn_plan() -> (Plan, Slot) {
+/// Weight `idx` of `count` MXFP4 weights after a 512-byte gap.
+pub(crate) fn kn_plan(idx: usize, count: usize) -> (Plan, Slot) {
     let form = tessera_lower::form::named("mxfp4").unwrap();
     let (dims, shape) = tessera_steps::pack_shape(&[4, 768, 1024], 4 * 768 * 1024);
-    let w = Slot {
+    let mut w = Slot {
         buffer: 1,
         offset: 512,
         len: 4 * 768 * 1024,
@@ -545,11 +548,13 @@ pub(crate) fn kn_plan() -> (Plan, Slot) {
         dims,
         shape,
     };
+    let wb = w.bytes();
+    w.offset += idx * wb;
     let k = KernelRef::new(OneLaunch("kn"));
     let s = step_of(0, k, vec![w, w], Slot::floats(2, 768));
     let plan = Plan {
         steps: vec![s],
-        buffers: vec![64, w.start() + w.bytes(), 768 * 4],
+        buffers: vec![64, 512 + count * wb, 768 * 4],
         zones: vec![0; 3],
         ..Default::default()
     };
@@ -559,7 +564,7 @@ pub(crate) fn kn_plan() -> (Plan, Slot) {
 #[test]
 fn mx4_kn_cache() {
     let (_guard, ctx) = lanes_ctx();
-    let (plan, w) = kn_plan();
+    let (plan, w) = kn_plan(0, 1);
     let mut c = crate::mx4_kn::Mx4KnCache::<TinyDevice>::default();
     c.bind_plan(&plan);
     let ensure = |c: &mut crate::mx4_kn::Mx4KnCache<TinyDevice>, span: usize| {
@@ -598,7 +603,7 @@ fn mx4_kn_cache() {
     assert_eq!(r.mx4_kn.bytes(), 0);
 }
 fn kn_runner() -> Runner<TinyDevice> {
-    let mut r = Runner::<TinyDevice>::new(kn_plan().0, &Settings::default()).unwrap();
+    let mut r = Runner::<TinyDevice>::new(kn_plan(0, 1).0, &Settings::default()).unwrap();
     arm(r.ctx, 0, 0);
     r.ensure_mx4_kn(None).unwrap();
     assert!(r.mx4_kn.bytes() > 0);
@@ -665,45 +670,34 @@ fn mx4_kn_cache_dirty() {
 #[test]
 fn mx4_kn_reuse() {
     let (_guard, ctx) = lock_ctx();
-    let len = 4 * 768 * 1024;
-    let (dims, shape) = tessera_steps::pack_shape(&[4, 768, 1024], len);
-    let mut w0 = Slot::floats(1, len / 4);
-    (w0.offset, w0.len, w0.dims, w0.shape) = (512, len, dims, shape);
-    w0.form = tessera_lower::form::named("mxfp4").unwrap();
-    let wb = w0.bytes();
-    let mk = |idx: usize| {
-        let mut w = w0;
-        w.offset = 512 + idx * wb;
-        let k = KernelRef::new(OneLaunch("kn"));
-        let step = step_of(0, k, vec![w, w], Slot::floats(2, 768));
-        let mut p = Plan::default();
-        (p.id, p.steps) = (Plan::fresh(), vec![step]);
-        (p.buffers, p.zones) = (vec![64, 512 + 3 * wb, 768 * 4], vec![0; 3]);
+    let wb = kn_plan(0, 1).1.bytes();
+    let mk = |idx| {
+        let mut p = kn_plan(idx, 3).0;
+        p.id = Plan::fresh();
         p
     };
     let (pa, pb, pc) = (mk(0), mk(1), mk(2));
     let mut r = Runner::<TinyDevice>::new(pa.clone(), &Settings::default()).unwrap();
     r.launching(crate::tiny_test::graphed(true));
-    let snap = || {
-        let s = ctx.state();
-        (s.captures, s.replays)
-    };
     let base = r.base.held.total() + r.base.stage;
     r.base.budget = Some(base + 2 * wb as u64);
     r.submit(0..1).unwrap();
-    assert_eq!((r.mx4_kn.bytes(), snap()), (wb as u64, (1, 1)));
+    assert_eq!((r.mx4_kn.bytes(), ctx.cap_replays()), (wb as u64, (1, 1)));
     r.replan(&pb).unwrap();
     r.submit(0..1).unwrap();
     assert_eq!((r.mx4_kn.bytes(), r.graphs.len()), (2 * wb as u64, 2));
-    assert_eq!(snap(), (2, 2));
+    assert_eq!(ctx.cap_replays(), (2, 2));
     r.replan(&pa).unwrap();
     r.submit(0..1).unwrap();
-    assert_eq!((r.mx4_kn.bytes(), snap()), (2 * wb as u64, (2, 3)));
+    assert_eq!(
+        (r.mx4_kn.bytes(), ctx.cap_replays()),
+        (2 * wb as u64, (2, 3))
+    );
     r.base.budget = Some(base + wb as u64);
     r.replan(&pc).unwrap();
     r.submit(0..1).unwrap();
     assert_eq!((r.mx4_kn.bytes(), r.graphs.len()), (wb as u64, 1));
-    assert_eq!(snap(), (3, 4));
+    assert_eq!(ctx.cap_replays(), (3, 4));
 }
 #[test]
 fn fp4_shadow_lifecycle() {
@@ -790,11 +784,6 @@ fn expert_plan(id: u64, experts: u32, stride: usize, extra: usize) -> Plan {
     plan.id = id;
     plan.weights.push(loaded(0, weight));
     plan
-}
-fn stream_settings(memory: u64, staging: bool) -> Settings {
-    let mut s = Settings::default();
-    (s.memory, s.weight_streaming, s.weight_staging) = (Memory::Bytes(memory), true, staging);
-    s
 }
 #[test]
 fn validate_plan_paged() {

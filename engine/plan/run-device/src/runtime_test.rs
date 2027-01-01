@@ -3,7 +3,7 @@
 use crate::testing::device;
 use crate::tiny_test::{
     CountTransport, MockSum, NoopGrid, SumLog, TinyDevice, graphed, held, kept_info, lock_ctx,
-    make_plan, open_runner, open_runner_with, rank_on, resident, settings, step_of,
+    make_plan, open_runner, open_runner_with, rank_on, rank_over, resident, settings, step_of,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -174,17 +174,17 @@ fn commit_keeps_graph() {
         r.bind(COMMIT, c);
         r.submit(0..1).unwrap();
     }
-    assert_eq!((ctx.counts().3, ctx.counts().4), (1, 8));
+    assert_eq!(ctx.cap_replays(), (1, 8));
     for c in [32, 16] {
         r.bind(Context, c);
         r.submit(0..1).unwrap();
     }
-    assert_eq!((ctx.counts().3, ctx.counts().4), (2, 10));
+    assert_eq!(ctx.cap_replays(), (2, 10));
     for c in [1, 2, 1] {
         r.bind(COMMIT, c);
         r.submit(1..2).unwrap();
     }
-    assert_eq!((ctx.counts().3, ctx.counts().4), (4, 13));
+    assert_eq!(ctx.cap_replays(), (4, 13));
 }
 #[test]
 fn cold_plan_timers() {
@@ -403,7 +403,7 @@ fn profile_collects_step_marks() {
     let mut runner = open_runner(plan.clone(), true);
     // Profiling off captures a graph without marked compiles.
     runner.submit(0..3).unwrap();
-    assert!((ctx.counts().3, ctx.counts().4) == (1, 1) && ctx.state().marked_launches == 0);
+    assert!(ctx.cap_replays() == (1, 1) && ctx.state().marked_launches == 0);
     // Profiling on collects marks and drops zero/collect stamp gaps.
     runner.profiling(true);
     runner.submit(0..3).unwrap();
@@ -423,7 +423,7 @@ fn profile_collects_step_marks() {
     // Turning profiling off resumes cached graph replay.
     runner.profiling(false);
     runner.submit(0..3).unwrap();
-    assert!((ctx.counts().3, ctx.counts().4) == (1, 2) && ctx.state().marked_launches == 2);
+    assert!(ctx.cap_replays() == (1, 2) && ctx.state().marked_launches == 2);
 }
 /// The K and V slots of `kv_runner`.
 fn kv_slots() -> [Slot; 2] {
@@ -801,7 +801,8 @@ fn pager_runner_coherence() {
     let dev = paged_dev(1, st, 1460, (true, 2, 0));
     assert!(dev.pager.as_ref().unwrap().fixed_vram_bytes() > 64);
     let (d0, h) = (rdesc(&dev, 0), rd(ctx, rdesc(&dev, 0) + HEAD as u64));
-    let (h0, mut rk) = (hb(ctx, d0), mk_rk(dev, MockSum::new(ctx, true, false).0));
+    let h0 = hb(ctx, d0);
+    let mut rk = rank_over(dev, Some(Box::new(MockSum::new(ctx, true, false).0))).0;
     let chk = || assert!(at_host(ctx, d0, h0, 3..8));
     hits(ctx, h, &[10; 8]);
     ctx.state().downloads = 0;
@@ -827,10 +828,8 @@ fn pager_runner_coherence() {
     p3.ranks = 2;
     let (sum3, _, _) = MockSum::new(ctx, false, false);
     let fails3 = sum3.fail_pause.clone();
-    let mut rk3 = mk_rk(
-        Runner::<TinyDevice>::new(p3, &settings(None)).unwrap(),
-        sum3,
-    );
+    let dev3 = Runner::<TinyDevice>::new(p3, &settings(None)).unwrap();
+    let mut rk3 = rank_over(dev3, Some(Box::new(sum3))).0;
     rk3.queue(0..1).unwrap();
     assert!(ctx.state().grid_running);
     fails3.lock().unwrap().extend([true, true, true]);
@@ -839,8 +838,7 @@ fn pager_runner_coherence() {
     assert!(rk3.queue(0..1).is_ok() && rk3.repeat(1, 1).is_ok() && !ctx.state().grid_running);
     // Peer fault between fit and unlend refreshes beside and ledger.
     ctx.reset();
-    let (mut s, mut p1) = (settings(None), wplan(1));
-    (s.memory, s.weight_streaming) = (tessera_engine_settings::Memory::Bytes(1500), true);
+    let (s, mut p1) = (crate::tiny_test::stream_settings(1500, false), wplan(1));
     (p1.id, p1.buffers) = (Plan::fresh(), vec![2048, 64]);
     let mut r = Runner::<TinyDevice>::new(p1.clone(), &s).unwrap();
     r.load_packed(0, &pay(1)).unwrap();

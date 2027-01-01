@@ -406,21 +406,14 @@ impl<D: Device> Pager<D> {
         let mut lending = std::mem::take(&mut self.lending);
         let fitted = lending.fit(ctx, tail, |idx| self.source(idx));
         self.lending = lending;
-        match fitted {
-            Ok(pairs) => {
-                if !pairs.is_empty() {
-                    self.busy.set(false);
-                    self.sync_fault(ctx);
-                    if self.stale_desc {
-                        self.repair_host_descs(ctx)?;
-                    } else {
-                        self.retarget(pairs);
-                    }
-                }
-                Ok(())
+        let pairs = self.or_abort(ctx, fitted)?;
+        if !pairs.is_empty() {
+            self.busy.set(false);
+            if !self.sync_ready(ctx)? {
+                self.retarget(pairs);
             }
-            Err(e) => (self.abort(ctx), Err(e)).1,
         }
+        Ok(())
     }
 
     /// Whether copies wait for cross-rank steps.
@@ -517,20 +510,16 @@ impl<D: Device> Pager<D> {
             this.staging = st;
             r
         };
-        match run(self) {
-            Ok(true) => {
-                self.busy.set(false);
-                self.sync_fault(ctx);
-                if self.stale_desc {
-                    self.repair_host_descs(ctx)?;
-                    repaired = true;
-                    run(self).map_err(|e| (self.abort(ctx), e).1)?;
-                }
-                Ok(repaired)
+        let entered = run(self);
+        if self.or_abort(ctx, entered)? {
+            self.busy.set(false);
+            if self.sync_ready(ctx)? {
+                repaired = true;
+                let again = run(self);
+                self.or_abort(ctx, again)?;
             }
-            Ok(false) => Ok(repaired),
-            Err(e) => (self.abort(ctx), Err(e)).1,
         }
+        Ok(repaired)
     }
 
     pub(crate) fn note_ran(&mut self, steps: &Range<usize>) {
@@ -557,15 +546,11 @@ impl<D: Device> Pager<D> {
         let mut staging = std::mem::replace(&mut self.staging, Staging::idle());
         let res = staging.settle_open(ctx, |idx| self.source(idx));
         self.staging = staging;
-        match res {
-            Ok(true) => {
-                self.busy.set(false);
-                self.sync_fault(ctx);
-                Ok(())
-            }
-            Ok(false) => Ok(()),
-            Err(e) => (self.abort(ctx), Err(e)).1,
+        if self.or_abort(ctx, res)? {
+            self.busy.set(false);
+            self.sync_fault(ctx);
         }
+        Ok(())
     }
 
     /// Queues one copy step's work on the active lane.

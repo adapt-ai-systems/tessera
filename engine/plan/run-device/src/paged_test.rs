@@ -1,10 +1,9 @@
 use crate::device::{Runner, device_buf};
 use crate::paged::Pager;
 use crate::tiny_test::{
-    CountTransport, MockState, MockSum, TinyDevice, graphed, loaded, lock_ctx, make_plan, settings,
+    MockState, MockSum, TinyDevice, graphed, loaded, lock_ctx, make_plan, rank_over, settings,
+    stream_settings,
 };
-use std::sync::Arc;
-use tessera_engine_settings::Memory;
 use tessera_gpukit::device::{Device, DeviceBuffer, OVERLAP_LANE};
 use tessera_lower::kernels::{AllGather, Map};
 use tessera_lower::{KernelRef, Plan, Slot, Step, form::named};
@@ -12,7 +11,6 @@ use tessera_mem::{Buffer, DType};
 use tessera_run::testing::all_reduce;
 use tessera_run::zoned::Zoned;
 use tessera_run::{Error, Run, SampleRow, held::Held};
-use tessera_run_rank::Rank;
 use tessera_steps::paging::{Dense, Forecast, HEAD, TABLE, Unknown};
 
 fn with_st<T>(d: &TinyDevice, f: impl FnOnce(&MockState) -> T) -> T {
@@ -33,10 +31,6 @@ pub(crate) fn ag_step(r: Slot, w: Slot) -> Step {
 }
 pub(crate) fn ar_step(r: Slot, w: Slot) -> Step {
     Step::new(all_reduce(4), "cross", vec![r], w)
-}
-pub(crate) fn mk_rk(dev: Runner<TinyDevice>, sum: MockSum) -> Rank<CountTransport> {
-    let rk = Rank::with_runner(Box::new(dev), CountTransport(Arc::default())).unwrap();
-    rk.with_grid(Some(Box::new(sum))).unwrap()
 }
 pub(crate) fn wplan(n: usize) -> Plan {
     let f = named("trellis_k4_mul1").unwrap();
@@ -169,9 +163,7 @@ pub(crate) fn runner(n: usize, staged: bool, bufs: usize, budget: u64) -> Runner
     (p.id, p.commits, p.buffers) = (Plan::fresh(), 1, vec![b0, bufs]);
     let reads: Vec<_> = p.weights.iter().map(|l| l.slot).collect();
     p.steps = vec![step(reads, Slot::floats(1, 16)); 3];
-    let mut s = settings(None);
-    (s.memory, s.weight_streaming, s.weight_staging) = (Memory::Bytes(budget), true, staged);
-    let mut r = Runner::<TinyDevice>::new(p, &s).unwrap();
+    let mut r = Runner::<TinyDevice>::new(p, &stream_settings(budget, staged)).unwrap();
     if staged {
         r.launching(graphed(true));
     }
@@ -187,9 +179,7 @@ pub(crate) fn paged_dev(n: usize, steps: Vec<Step>, bud: u64, cfg: (bool, u32, u
     let mut p = wplan(n);
     (p.id, p.ranks, p.commits) = (Plan::fresh(), cfg.1, cfg.2);
     (p.buffers, p.steps) = (vec![(n * 1280).max(2048), 64], steps);
-    let mut s = settings(None);
-    (s.memory, s.weight_streaming, s.weight_staging) = (Memory::Bytes(bud), true, cfg.0);
-    let mut d = Runner::<TinyDevice>::new(p, &s).unwrap();
+    let mut d = Runner::<TinyDevice>::new(p, &stream_settings(bud, cfg.0)).unwrap();
     d.launching(graphed(true));
     (0..n).for_each(|i| d.load_packed(i as u32, &pay(1 + i as u8 * 10)).unwrap());
     d
@@ -326,7 +316,8 @@ fn pager_rank_drain_faults() {
         assert!(d.pager.as_ref().unwrap().fixed_vram_bytes() > 64);
         let (da, h0) = dh(ctx, &d);
         let db = if n > 1 { rdesc(&d, 1) } else { 0 };
-        (mk_rk(d, MockSum::new(ctx, cap, false).0), da, db, h0)
+        let rk = rank_over(d, Some(Box::new(MockSum::new(ctx, cap, false).0))).0;
+        (rk, da, db, h0)
     };
     // Interior external step restores skipped weight A across splits.
     let mut st = wsteps(5, s4);
@@ -424,7 +415,7 @@ fn pager_rank_drain_faults() {
     let ((d0, h), (mut sum, _, _)) = (dh(ctx, &dev), MockSum::new(ctx, true, false));
     let (p0, h0) = (d0.wrapping_add(dl(ctx, d0, 0)), hb(ctx, d0));
     (sum.check_finishes, *sum.fail_check_finish.lock().unwrap()) = (true, true);
-    let mut rk = mk_rk(dev, sum);
+    let mut rk = rank_over(dev, Some(Box::new(sum))).0;
     hits(ctx, h, &[0, 0, 0, 0, 0, 0, 1000, 500]);
     ctx.state().drop_q = true;
     assert!(rk.submit(0..2).is_err() && eq(ctx, p0, 128, 1));

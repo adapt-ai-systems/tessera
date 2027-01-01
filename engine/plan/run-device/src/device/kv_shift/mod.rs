@@ -28,6 +28,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> KvShifter<D> {
         })
     }
 
+    fn open_once(s: &mut Option<Option<Self>>, sum: &mut Grid<'_>, op: &str) -> Result<(), Error> {
+        if s.is_none() {
+            pause_grid(sum)?;
+            let open = Self::open().inspect_err(|e| eprintln!("tessera: {op} on host: {e}"));
+            *s = Some(open.ok());
+        }
+        Ok(())
+    }
+
     fn ensure(
         ctx: &D,
         slot: &mut Option<DeviceBuffer<D>>,
@@ -135,13 +144,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         match op {
             KvBulkOp::ProbeShift => Ok(can && !matches!(self.kv_shift, Some(None))),
             KvBulkOp::Warmup => {
-                if can && self.kv_shift.is_none() {
-                    pause_grid(&mut sum)?;
-                    self.kv_shift = Some(
-                        KvShifter::open()
-                            .inspect_err(|e| eprintln!("tessera: kv shift warmup on host: {e}"))
-                            .ok(),
-                    );
+                if can {
+                    KvShifter::open_once(&mut self.kv_shift, &mut sum, "kv shift warmup")?;
                 }
                 if !self.ctx.capturing() && !self.ctx.unified() {
                     let _ = io
@@ -154,8 +158,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             KvBulkOp::Upload(s) => {
                 let ok = io.borrow_mut().upload_spans(held, s, sum)?;
                 if ok {
-                    s.iter().for_each(|&(sl, _, _)| held.mark_slot_written(sl));
-                    self.fence.mark(self.ctx, self.ctx.note_queued());
+                    self.note_written(s.iter().map(|o| o.0));
                 }
                 Ok(ok)
             }
@@ -165,24 +168,21 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 if io.borrow().has_pending() {
                     io.borrow_mut().drain()?;
                 }
-                if self.kv_shift.is_none() {
-                    pause_grid(&mut sum)?;
-                    self.kv_shift = Some(
-                        KvShifter::open()
-                            .inspect_err(|e| eprintln!("tessera: kv shift on host: {e}"))
-                            .ok(),
-                    );
-                }
+                KvShifter::open_once(&mut self.kv_shift, &mut sum, "kv shift")?;
                 let Some(sh) = self.kv_shift.as_mut().and_then(|s| s.as_mut()) else {
                     return Ok(false);
                 };
                 let ok = sh.run(self.ctx, held, ops, sum)?;
                 if ok {
-                    ops.iter().for_each(|o| held.mark_slot_written(o.0));
-                    self.fence.mark(self.ctx, self.ctx.note_queued());
+                    self.note_written(ops.iter().map(|o| o.0));
                 }
                 Ok(ok)
             }
         }
+    }
+
+    fn note_written(&mut self, slots: impl Iterator<Item = tessera_lower::Slot>) {
+        slots.for_each(|sl| self.base.held.mark_slot_written(sl));
+        self.fence.mark(self.ctx, self.ctx.note_queued());
     }
 }

@@ -63,17 +63,17 @@ fn capture_oom_retries() {
     ctx.state().fail_capture = true;
     let err = runner.submit(0..2).unwrap_err().to_string();
     assert!(err.contains("out of memory"), "{err}");
-    assert_eq!((ctx.counts().3, ctx.counts().4), (0, 0));
+    assert_eq!(ctx.cap_replays(), (0, 0));
     // Cached graphs make room, so one retry captures and replays.
     runner.submit(0..2).unwrap();
-    assert_eq!((ctx.counts().3, ctx.counts().4), (1, 1));
+    assert_eq!(ctx.cap_replays(), (1, 1));
     ctx.state().fail_capture = true;
     runner.submit(0..1).unwrap();
     let ev = ctx.state().events.clone();
     // Each failing capture is one-shot: two attempts, then success.
     assert_eq!(ev.iter().filter(|e| **e == "capture_err").count(), 2);
     assert!(ev.iter().any(|e| e.starts_with("drop_graph:")), "{ev:?}");
-    assert_eq!((ctx.counts().3, ctx.counts().4), (2, 2));
+    assert_eq!(ctx.cap_replays(), (2, 2));
     runner.replan(&scratch_plan(&[65_536, 65_536])).unwrap();
     let (f0, mut next) = (ctx.counts().1, make_plan(vec![256, 512], vec![]));
     (next.kept, next.kept_info) = (
@@ -126,19 +126,18 @@ fn sum_counts(log: &Arc<Mutex<SumLog>>) -> (usize, usize, usize) {
 fn sums_capture_once() {
     let plan = ranked_plan(256);
     let (_guard, mut rank, ctx, _, (log, job)) = open_rank(plan.clone(), true, true);
-    let cr = || (ctx.counts().3, ctx.counts().4);
     let input = Tensor::f32(vec![4], vec![1.0, 2.0, 3.0, 4.0]);
     let want = [4.0, 8.0, 12.0, 16.0, 4.0, 8.0, 12.0, 16.0];
     rank.write(plan.steps[0].write, input.view()).unwrap();
     rank.submit(0..plan.steps.len()).unwrap();
     // All 6 steps capture into 1 graph.
-    assert!(cr() == (1, 1) && rd(ctx, job) == 3);
+    assert!(ctx.cap_replays() == (1, 1) && rd(ctx, job) == 3);
     assert!(rank.read(plan.steps[5].write).unwrap().floats().unwrap() == want);
     // Replays reuse the graph and keep the grid up.
     for pass in 2..=3 {
         rank.write(plan.steps[0].write, input.view()).unwrap();
         rank.submit(0..plan.steps.len()).unwrap();
-        assert!(cr() == (1, pass) && rd(ctx, job) == pass as u64 * 3);
+        assert!(ctx.cap_replays() == (1, pass) && rd(ctx, job) == pass as u64 * 3);
     }
     assert_eq!(sum_counts(&log), (1, 0, 3));
     // Scratch growth pauses first, invalidates, then re-captures cleanly.
@@ -147,7 +146,7 @@ fn sums_capture_once() {
     assert_eq!(sum_counts(&log), (1, 1, 3));
     rank.write(large.steps[0].write, input.view()).unwrap();
     rank.submit(0..large.steps.len()).unwrap();
-    assert!(cr() == (2, 4) && rd(ctx, job) == 13 && sum_counts(&log) == (2, 1, 4));
+    assert!(ctx.cap_replays() == (2, 4) && rd(ctx, job) == 13 && sum_counts(&log) == (2, 1, 4));
     // Warm replan reuses buffers and graphs without pausing.
     let small = ranked_plan(256);
     rank.replan(&small).unwrap();
@@ -160,7 +159,7 @@ fn sums_capture_once() {
         }
     }
     // Zero extra pauses or restarts across warm A <-> B switches.
-    assert!(sum_counts(&log) == (3, 2, 11) && cr() == (3, 11));
+    assert!(sum_counts(&log) == (3, 2, 11) && ctx.cap_replays() == (3, 11));
     // Dropping pauses the persistent grid before freeing buffers.
     drop(rank);
     assert_eq!(sum_counts(&log).1, 3);
@@ -170,26 +169,29 @@ fn sums_split_fallbacks() {
     let plan = ranked_plan(256);
     let n = plan.steps.len();
     let input = Tensor::f32(vec![4], vec![1.0, 2.0, 3.0, 4.0]);
-    let cr = |c: &TinyDevice| (c.counts().3, c.counts().4);
     // Non-capturable Sum splits and pauses on cold capture.
     {
         let (_g, mut rank, ctx, _, (log, job)) = open_rank(plan.clone(), false, true);
         rank.submit(0..n).unwrap();
-        assert!(cr(ctx) == (3, 3) && rd(ctx, job) == 5 && sum_counts(&log) == (2, 2, 1));
+        assert!(ctx.cap_replays() == (3, 3) && rd(ctx, job) == 5 && sum_counts(&log) == (2, 2, 1));
         // Second pass hits all 3 graphs with zero pauses.
         rank.submit(0..n).unwrap();
-        assert!(cr(ctx) == (3, 6) && rd(ctx, job) == 8 && sum_counts(&log) == (3, 2, 2));
+        assert!(ctx.cap_replays() == (3, 6) && rd(ctx, job) == 8 && sum_counts(&log) == (3, 2, 2));
     }
     // Profiling captures a stamped graph and keeps the grid warm.
     {
         let (_g, mut rank, ctx, _, (log, _)) = open_rank(plan.clone(), true, true);
         rank.submit(0..n).unwrap();
-        assert!(cr(ctx) == (1, 1) && sum_counts(&log) == (1, 0, 1));
+        assert!(ctx.cap_replays() == (1, 1) && sum_counts(&log) == (1, 0, 1));
         rank.profiling(true);
         for _ in 0..3 {
             rank.submit(0..n).unwrap();
         }
-        assert!(cr(ctx) == (2, 4) && log.lock().unwrap().timed && sum_counts(&log) == (2, 1, 4));
+        assert!(
+            ctx.cap_replays() == (2, 4)
+                && log.lock().unwrap().timed
+                && sum_counts(&log) == (2, 1, 4)
+        );
         let prof = rank.take_profile().unwrap();
         let ar = tessera_run::Profile::key(&plan.steps[1]);
         assert!(prof.spent["gpu: graph"].count == 3 && prof.spent["gpu: graph"].seconds > 0.0);
@@ -208,19 +210,19 @@ fn sums_split_fallbacks() {
         assert_eq!(prof.spent[&ar].attrs, Some(want));
         rank.profiling(false);
         rank.submit(0..n).unwrap();
-        assert!(cr(ctx) == (2, 5) && sum_counts(&log) == (2, 1, 5));
+        assert!(ctx.cap_replays() == (2, 5) && sum_counts(&log) == (2, 1, 5));
     }
     // Host-fallback AllGather splits while AllReduces capture together.
     {
         let (_g, mut rank, ctx, ex, (log, job)) = open_rank(plan.clone(), true, false);
         rank.write(plan.steps[0].write, input.view()).unwrap();
         rank.submit(0..n).unwrap();
-        assert!(cr(ctx) == (2, 2) && *ex.lock().unwrap() == 1 && rd(ctx, job) == 3);
+        assert!(ctx.cap_replays() == (2, 2) && *ex.lock().unwrap() == 1 && rd(ctx, job) == 3);
         let want = [4.0, 8.0, 12.0, 16.0, 4.0, 8.0, 12.0, 16.0];
         assert!(rank.read(plan.steps[5].write).unwrap().floats().unwrap() == want);
         // Second pass reuses the cached split with zero pauses.
         rank.submit(0..n).unwrap();
-        assert!(cr(ctx) == (2, 4) && sum_counts(&log) == (2, 1, 2));
+        assert!(ctx.cap_replays() == (2, 4) && sum_counts(&log) == (2, 1, 2));
     }
 }
 /// OOM on one rank frees only that rank's cached graphs.
@@ -254,11 +256,11 @@ fn rank_oom_evicts() {
     // The eviction had to quiesce the peer's running grid.
     assert!(hot && sum_counts(&log).1 > paused && rd(ctx, job) > 0);
     // Peer replays warm, the evicted rank recaptures its graph.
-    let (cap, rep) = (ctx.counts().3, ctx.counts().4);
+    let (cap, rep) = ctx.cap_replays();
     peer.submit(0..steps).unwrap();
-    assert_eq!((ctx.counts().3, ctx.counts().4), (cap, rep + 1));
+    assert_eq!(ctx.cap_replays(), (cap, rep + 1));
     tight.submit(0..steps).unwrap();
-    assert_eq!((ctx.counts().3, ctx.counts().4), (cap + 1, rep + 2));
+    assert_eq!(ctx.cap_replays(), (cap + 1, rep + 2));
 }
 fn nothing(_: &Tree, _: T) -> Option<Vec<Draft>> {
     None
@@ -507,7 +509,7 @@ fn rank_io_kv_pause() {
     drop((rank, restart));
     ctx.state().grid_running = false;
     // Phase 3: budgeted MX4 repack pauses before free.
-    let (mut plan, w) = kn_plan();
+    let (mut plan, w) = kn_plan(0, 1);
     plan.ranks = 2;
     plan.weights.push(loaded(0, w));
     let mut grow = plan.clone();
@@ -589,7 +591,7 @@ fn eager_rows_skip_graph() {
         rank.write(plan.steps[0].write, input.view()).unwrap();
         rank.submit(0..plan.steps.len()).unwrap();
         // Nothing is captured or replayed.
-        assert_eq!((ctx.counts().3, ctx.counts().4), (0, 0));
+        assert_eq!(ctx.cap_replays(), (0, 0));
         assert_eq!(rd(ctx, job), pass * 3);
     }
     assert_eq!(
@@ -641,15 +643,14 @@ fn kv_growth_graph_survival() {
         p
     };
     let (_g, mut r, ctx) = open_mock(mk(10, 1024, false));
-    let cr = || (ctx.counts().3, ctx.counts().4);
     r.submit(0..1).unwrap();
     r.submit(1..2).unwrap();
-    assert_eq!(cr(), (2, 2));
+    assert_eq!(ctx.cap_replays(), (2, 2));
     r.replan(&mk(11, 4096, false)).unwrap();
     r.submit(1..2).unwrap();
-    assert_eq!(cr(), (2, 3));
+    assert_eq!(ctx.cap_replays(), (2, 3));
     r.submit(0..1).unwrap();
-    assert_eq!(cr(), (3, 4));
+    assert_eq!(ctx.cap_replays(), (3, 4));
     drop(r);
     let mut r = open_runner(mk(20, 1024, false), true);
     ctx.state().rebind_graphs = true;

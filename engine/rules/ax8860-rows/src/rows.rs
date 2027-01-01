@@ -50,6 +50,10 @@ enum Norm {
         weighted: bool,
     },
     Softmax,
+    L2Clip {
+        threshold: f32,
+        eps: f32,
+    },
 }
 
 impl Norm {
@@ -57,13 +61,14 @@ impl Norm {
         match self {
             Self::Rms { .. } => "ax8860_rms_norm",
             Self::Softmax => "ax8860_softmax",
+            Self::L2Clip { .. } => "ax8860_l2_clip",
         }
     }
 
     /// Jobs for each group.
     fn jobs(self) -> usize {
         match self {
-            Self::Rms { .. } => 3,
+            Self::Rms { .. } | Self::L2Clip { .. } => 3,
             Self::Softmax => 5,
         }
     }
@@ -73,6 +78,7 @@ impl Norm {
         match self {
             Self::Rms { eps, weighted } => (1 + usize::from(weighted), [1.0 / width as f32, eps]),
             Self::Softmax => (3, [std::f32::consts::LOG2_E, LOWEST]),
+            Self::L2Clip { threshold, eps } => (4, [threshold, eps]),
         }
     }
 }
@@ -263,6 +269,17 @@ fn propose_softmax(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     norm_drafts(tree, at, &site, Norm::Softmax, None)
 }
 
+fn propose_l2_clip(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let site: Stage = tree.site(at)?;
+    let Row::L2Clip { threshold, eps } = site.stage else {
+        return None;
+    };
+    if site.width == 0 || !threshold.is_finite() || !eps.is_finite() || eps < 0.0 {
+        return None;
+    }
+    norm_drafts(tree, at, &site, Norm::L2Clip { threshold, eps }, None)
+}
+
 /// The norm alone, then with the stages before it.
 fn norm_drafts(
     tree: &Tree,
@@ -276,6 +293,8 @@ fn norm_drafts(
         let mut program = Program::new(inputs + usize::from(gains.is_some()));
         if matches!(norm, Norm::Softmax) {
             program.use_exp2();
+        } else if matches!(norm, Norm::L2Clip { .. }) && !width.is_multiple_of(NORM_STEP) {
+            program.reserve_temp();
         }
         program
     };
@@ -324,3 +343,4 @@ fn norm_drafts(
 tessera_lower::rule!("ax8860_map", propose_map, lacks = LACKS);
 tessera_lower::rule!("ax8860_rms_norm", propose_rms, lacks = LACKS);
 tessera_lower::rule!("ax8860_softmax", propose_softmax, lacks = LACKS);
+tessera_lower::rule!("ax8860_l2_clip", propose_l2_clip, lacks = LACKS);

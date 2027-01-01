@@ -386,7 +386,7 @@ fn summed_walk(g: &Graph, uses: &[u32], id: NodeId, seen: &mut Vec<NodeId>) -> b
         rem = rem.saturating_sub(hits);
         let reader = NodeId(j as u32);
         match &node.op {
-            Op::Select(Select::Gather)
+            Op::Select(Select::Gather) | Op::Conv(_)
                 if node.args[0] == id && summed_walk(g, uses, reader, seen) =>
             {
                 return true;
@@ -402,7 +402,7 @@ fn summed_walk(g: &Graph, uses: &[u32], id: NodeId, seen: &mut Vec<NodeId>) -> b
                     || node
                         .args
                         .iter()
-                        .any(|&a| matches!(g.node(a).op, Op::Weight(_)));
+                        .any(|&a| matches!(g.node(a).op, Op::Weight(_) | Op::Attend(_)));
                 if !non_res || summed_walk(g, uses, reader, seen) {
                     return true;
                 }

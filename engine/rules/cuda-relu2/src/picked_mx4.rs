@@ -576,7 +576,7 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
     accepts = dgrp_accepts,
     emits = form_bf16(form) == Some(self.s.y_bf16),
     needs = needs(Backend::Cuda, dgrp_smem(self.s.x_bf16, self.tc, self.bn128, self.bf16_tc, self.s.k, dgrp_k32(&self.s, self.tc)), dgrp_shape(self).1),
-    order = Order::PerConfig,
+    order = Order::Any,
     source = dgrp_source(self),
     launches = dgrp_launches,
     load = dgrp_load,

@@ -2,7 +2,7 @@
 
 use crate::paged::bound;
 use std::collections::HashMap;
-use tessera_gpukit::device::{COPY_LANE, Device};
+use tessera_gpukit::device::{COPY_LANE, Device, DeviceBuffer};
 use tessera_lower::{Plan, Slot};
 use tessera_mem::{Move, pair_runs};
 use tessera_run::Error;
@@ -254,7 +254,7 @@ impl<D: Device> HostKv<D> {
 
 /// Pinned KV transfer state owned by one device runner.
 pub(crate) struct KvMem<D: Device> {
-    pub(crate) stage: Option<crate::kv::Pinned<D>>,
+    pub(crate) stage: Option<DeviceBuffer<D>>,
     pub(crate) host: Option<HostKv<D>>,
     /// Stashed host KV pool from a prior runner.
     pub(crate) saved: Option<HostKv<D>>,

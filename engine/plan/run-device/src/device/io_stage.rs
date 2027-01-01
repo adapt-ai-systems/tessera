@@ -1,9 +1,8 @@
 //! Pinned host staging for discrete GPU uploads and readbacks.
 
 use super::{Runner, device_buf};
-use crate::kv::Pinned;
 use crate::{Grid, pause_grid};
-use tessera_gpukit::device::{Device, OVERLAP_LANE};
+use tessera_gpukit::device::{Device, DeviceBuffer, OVERLAP_LANE};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Slot;
 use tessera_mem::{Tensor, View, copy};
@@ -20,7 +19,7 @@ const ALIGN: usize = 256;
 /// Reusable pinned host staging buffer for discrete GPU async DMA.
 pub(crate) struct IoStage<D: Device> {
     ctx: &'static D,
-    pin: Option<Pinned<D>>,
+    pin: Option<DeviceBuffer<D>>,
     used: usize,
     used_overlap: bool,
     failed: bool,
@@ -38,7 +37,7 @@ impl<D: Device> IoStage<D> {
     }
 
     fn cap(&self) -> usize {
-        self.pin.as_ref().map_or(0, |p| p.cap)
+        self.pin.as_ref().map_or(0, |p| p.size())
     }
 
     pub(crate) fn has_pending(&self) -> bool {
@@ -100,17 +99,19 @@ impl<D: Device> IoStage<D> {
         pause_grid(&mut sum)?;
         self.drain()?;
         self.pin = None;
-        self.pin = Pinned::open(self.ctx, need);
+        self.pin = DeviceBuffer::pinned(self.ctx, need).ok();
         self.failed = self.pin.is_none();
         Ok(!self.failed)
     }
 
     fn slice(&self, off: usize, len: usize) -> &[u8] {
-        &self.pin.as_ref().expect("pinned stage").bytes()[off..off + len]
+        let pin = self.pin.as_ref().and_then(|p| p.mapped());
+        &pin.expect("pinned stage")[off..off + len]
     }
 
     fn slice_mut(&mut self, off: usize, len: usize) -> &mut [u8] {
-        &mut self.pin.as_mut().expect("pinned stage").bytes_mut()[off..off + len]
+        let pin = self.pin.as_mut().and_then(|p| p.mapped_mut());
+        &mut pin.expect("pinned stage")[off..off + len]
     }
 
     fn queue_bytes(&mut self, dev_ptr: u64, src: &[u8]) -> Result<(), Error> {

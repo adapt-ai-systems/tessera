@@ -1,5 +1,8 @@
 //! Tensor parallel splits matmuls. Expert parallel splits sets.
 
+mod broadcast;
+#[cfg(test)]
+mod broadcast_test;
 mod coalesce;
 mod coalesce_gather;
 #[cfg(test)]
@@ -106,7 +109,7 @@ pub fn shard_with(
     let has_overlay = out.weights.iter().any(|w| {
         w.path
             .iter()
-            .any(|seg| matches!(seg, PathSeg::Field(s) if s == "overlay"))
+            .any(|s| matches!(s, PathSeg::Field(f) if f == "overlay"))
     });
     let mut uses = count_uses(&out);
     let mut at = 0;
@@ -120,14 +123,31 @@ pub fn shard_with(
         let Some((mut tx, split_res)) = split_tx(&mut out, &mut uses, id, has_overlay, fast) else {
             continue;
         };
-        let moved = |n: NodeId| tx.moved(n);
-        let (head_in, id) = (moved(head_in), moved(id));
+        if let Err((fail, _)) = &split_res
+            && broadcast::is_clash(&out, *fail)
+        {
+            let w = &mut whole;
+            if let Some(n) =
+                broadcast::split_broadcast(&mut out, &mut uses, tx, id, has_overlay, fit, w)
+            {
+                (fast, base_clean, at) = (true, true, n);
+            }
+            continue;
+        }
+        let (head_in, id) = (tx.moved(head_in), tx.moved(id));
         let res = settle_tx(&mut out, &mut tx, split_res, Some(head_in), fast);
-        let w = Some(&mut whole);
-        if adopt_tx(&mut out, &mut uses, tx, res, fit, 0, w, fast, base_clean) {
-            fast = true;
-            base_clean = true;
-            at = id.0 as usize + 2;
+        if adopt_tx(
+            &mut out,
+            &mut uses,
+            tx,
+            res,
+            fit,
+            0,
+            Some(&mut whole),
+            fast,
+            base_clean,
+        ) {
+            (fast, base_clean, at) = (true, true, id.0 as usize + 2);
         }
     }
     let moe_grid = match moe {
@@ -155,9 +175,7 @@ pub fn shard_with(
             if try_one(&mut out, &mut uses, true)
                 || (grid.is_some() && try_one(&mut out, &mut uses, false))
             {
-                fast = true;
-                base_clean = true;
-                at += 1;
+                (fast, base_clean, at) = (true, true, at + 1);
             }
         }
     }
@@ -333,35 +351,6 @@ pub(super) fn returns(g: &Graph, uses: &[u32], id: NodeId) -> bool {
         && summed(g, uses, id)
 }
 
-/// Whether `id` is an RMS-normalized activation (optionally reshaped).
-fn is_rms(g: &Graph, mut id: NodeId) -> bool {
-    if let Op::View(View::Reshape(_)) = &g.node(id).op {
-        id = g.node(id).args[0];
-    }
-    matches!(
-        &g.node(id).op,
-        Op::Row(r) if r.0.last().is_some_and(|s| matches!(s, Stage::Rms { .. }))
-    )
-}
-
-/// Whether `args` form `r + r * weight` for an RMS-normalized `r`.
-fn gain_add(g: &Graph, args: &[NodeId]) -> bool {
-    let [a, b] = args else {
-        return false;
-    };
-    let scales = |base: NodeId, prod: NodeId| {
-        let p = g.node(prod);
-        is_rms(g, base)
-            && matches!(&p.op, Op::Row(r) if r.0 == [Stage::Mul])
-            && matches!(
-                p.args.as_slice(),
-                [x, w] if (*x == base && matches!(g.node(*w).op, Op::Weight(_)))
-                    || (*w == base && matches!(g.node(*x).op, Op::Weight(_)))
-            )
-    };
-    scales(*a, *b) || scales(*b, *a)
-}
-
 /// Whether a non-bias add reads `id` through post-ops.
 fn summed(g: &Graph, uses: &[u32], id: NodeId) -> bool {
     let mut seen = Vec::new();
@@ -386,7 +375,7 @@ fn summed_walk(g: &Graph, uses: &[u32], id: NodeId, seen: &mut Vec<NodeId>) -> b
         rem = rem.saturating_sub(hits);
         let reader = NodeId(j as u32);
         match &node.op {
-            Op::Select(Select::Gather)
+            Op::Select(Select::Gather) | Op::Conv(_)
                 if node.args[0] == id && summed_walk(g, uses, reader, seen) =>
             {
                 return true;
@@ -397,12 +386,12 @@ fn summed_walk(g: &Graph, uses: &[u32], id: NodeId, seen: &mut Vec<NodeId>) -> b
                 return true;
             }
             Op::Row(r) if r.0.contains(&Stage::Add) => {
-                let non_res = gain_add(g, &node.args)
+                let non_res = broadcast::gain_add(g, &node.args)
                     || overlay_add(g, &node.args)
                     || node
                         .args
                         .iter()
-                        .any(|&a| matches!(g.node(a).op, Op::Weight(_)));
+                        .any(|&a| matches!(g.node(a).op, Op::Weight(_) | Op::Attend(_)));
                 if !non_res || summed_walk(g, uses, reader, seen) {
                     return true;
                 }
